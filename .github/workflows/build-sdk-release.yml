@@ -34,9 +34,17 @@ jobs:
         uses: microsoft/setup-msbuild@v3
 
       - name: Install OpenUSD build script prerequisites
-        run: python -m pip install --upgrade pip PyOpenGL
+        run: python -m pip install --upgrade pip PyOpenGL Jinja2
+
+      - name: Cache OpenUSD + MaterialX SDK
+        id: cache-openusd
+        uses: actions/cache@v5
+        with:
+          path: third_party/OpenUSD-SDK
+          key: openusd-${{ runner.os }}-${{ github.event.inputs.openusd_tag || 'v26.11' }}-py311-mtlx-noimg-v1
 
       - name: Clone & build OpenUSD with MaterialX
+        if: steps.cache-openusd.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $tag = "${{ github.event.inputs.openusd_tag || 'v26.11' }}"
