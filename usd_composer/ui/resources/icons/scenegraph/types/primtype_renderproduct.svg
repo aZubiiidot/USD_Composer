@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="3.4" y="4.8" width="17.2" height="14.4" rx="1.4" fill="#2d476b"/>
+  <rect x="4.6" y="5.8" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="8" y="5.8" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="11.4" y="5.8" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="14.8" y="5.8" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="18.2" y="5.8" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="4.6" y="16.4" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="8" y="16.4" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="11.4" y="16.4" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="14.8" y="16.4" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="18.2" y="16.4" width="2" height="1.8" rx="0.4" fill="#17263d"/>
+  <rect x="5.2" y="8.8" width="13.6" height="6.4" rx="0.8" fill="#3aa8a2"/>
+  <polygon points="5.2,8.8 18.8,8.8 11.6,13.2" fill="#8de6de" fill-opacity="0.55"/>
+</svg>

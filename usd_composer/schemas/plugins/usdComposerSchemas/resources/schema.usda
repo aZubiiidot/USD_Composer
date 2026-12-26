@@ -1,0 +1,30 @@
+#usda 1.0
+(
+    subLayers = [
+        @usd/schema.usda@
+    ]
+)
+
+over "GLOBAL" (
+    customData = {
+        string libraryName = "usdComposerSchemas"
+        string libraryPath = "."
+        bool skipCodeGeneration = true
+    }
+) {
+}
+
+class "USDComposerAssetAPI" (
+    inherits = </APISchemaBase>
+    customData = {
+        token apiSchemaType = "singleApply"
+    }
+    doc = "USD Composer codeless API schema for pipeline asset tagging and metadata."
+) {
+    string usdComposer:assetTag = "" (
+        doc = "Pipeline asset tag or category."
+    )
+    string usdComposer:notes = "" (
+        doc = "Artist or pipeline notes for this prim."
+    )
+}

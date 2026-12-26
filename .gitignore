@@ -1,0 +1,47 @@
+# Python & Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+runtime/
+
+# Native C++/CUDA/OptiX Build Outputs & Deployed Binaries
+native/build/
+native/out/
+usd_composer/renderer/*.pyd
+usd_composer/renderer/*.pyd.old
+usd_composer/renderer/*.dll
+usd_composer/renderer/*.so
+usd_composer/renderer/*.ptx
+usd_composer/renderer/*.optixir
+usd_composer/renderer/*.fatbin
+*.pdb
+*.lib
+*.exp
+*.ilk
+
+# Third-Party SDKs (populated via bootstrap_deps.ps1 and CMake FetchContent)
+third_party/
+
+# Assets: ignore third-party showcase/demo assets, allow only small synthetic fixtures
+assets/*
+!assets/README.md
+!assets/test_*.usda
+!assets/cornell_box.usd
+**/*.dds
+**/*.dds.tmp
+assets/**/*.dds
+test_ref_tmp.usda
+
+# Local Caches, Private Preferences, Audits, Scratch & IDE State
+preferences/
+shader_cache/
+scratch/
+docs/2027_audit/
+AUDIT.md
+temp.md
+.vscode/
+optix7cache.db
+*.db-wal
+*.db-shm
+*.tmp

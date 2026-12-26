@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <ellipse cx="12" cy="8.6" rx="7.2" ry="3.2" fill="#7a5308"/>
+  <ellipse cx="12" cy="7.6" rx="7.2" ry="3.2" fill="#cf981b"/>
+  <ellipse cx="12.4" cy="7.2" rx="4.8" ry="1.9" fill="#ffe394"/>
+  <line x1="7.4" y1="12.2" x2="6.4" y2="17.6" stroke="#7a5308" stroke-width="1.1" stroke-linecap="round"/>
+  <polygon points="6,19.8 4.8,16.4 8.2,17" fill="#7a5308"/>
+  <line x1="12" y1="12.4" x2="12" y2="18.6" stroke="#cf981b" stroke-width="1.15" stroke-linecap="round"/>
+  <polygon points="12,20.8 10,17.4 14,17.4" fill="#ffe394"/>
+  <line x1="16.6" y1="12.2" x2="17.6" y2="17.6" stroke="#7a5308" stroke-width="1.1" stroke-linecap="round"/>
+  <polygon points="18,19.8 15.8,17 19.2,16.4" fill="#7a5308"/>
+</svg>

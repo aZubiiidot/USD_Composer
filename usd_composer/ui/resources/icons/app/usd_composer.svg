@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <g id="bottom-slab">
+    <path d="M 63 348 L 228 436 L 228 444 L 63 356 Z" fill="#132033"/>
+    <path d="M 228 436 L 393 348 L 393 356 L 228 444 Z" fill="#2d476b"/>
+    <path d="M 228 260 L 393 348 L 228 436 L 63 348 Z" fill="#1f324d"/>
+  </g>
+  <g id="top-slab">
+    <path d="M 119 286 L 284 374 L 284 382 L 119 294 Z" fill="#1a4563"/>
+    <path d="M 284 374 L 449 286 L 449 294 L 284 382 Z" fill="#3b87bd"/>
+    <path d="M 284 198 L 449 286 L 284 374 L 119 286 Z" fill="#27648f"/>
+  </g>
+  <g id="floating-cube">
+    <path d="M 196 108 L 256 140 L 256 204 L 196 172 Z" fill="#5ec8f2"/>
+    <path d="M 256 140 L 316 108 L 316 172 L 256 204 Z" fill="#3da5d9"/>
+    <path d="M 256 76 L 316 108 L 256 140 L 196 108 Z" fill="#9be4ff"/>
+  </g>
+</svg>

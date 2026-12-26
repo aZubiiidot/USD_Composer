@@ -1,0 +1,344 @@
+<#
+.SYNOPSIS
+    Bootstraps USD Composer build and runtime dependencies cleanly on Windows 10/11 x64.
+
+.DESCRIPTION
+    Sets up isolated embedded Python 3.11, Python packages (excluding PyPI `usd-core`),
+    OpenUSD 26.11 + MaterialX 1.39.5 + NVIDIA usd-mdl (prebuilt Release ZIP or -FromSource),
+    NVIDIA MDL SDK 2026.0.2, optional NVIDIA Omni Core Materials 2.1.0, VC++ runtime check,
+    optional OptiX SDK 9.1.0 detection, and compiles `usd_composer_native` via CMake.
+
+    Note: `bc7enc_rdo` (MIT/Unlicense) is automatically fetched via CMake FetchContent
+    if `third_party/bc7enc_rdo` is absent (only `bc7enc.cpp` + `rgbcx.cpp`; `ispc.exe` excluded).
+
+.PARAMETER FromSource
+    Build OpenUSD v26.11 (with MaterialX) and NVIDIA usd-mdl (with patches/plugin_loader_distiller.patch)
+    from upstream source repositories instead of downloading the prebuilt SDK release archive.
+
+.PARAMETER NoCoreMdl
+    Skip downloading NVIDIA Omni Core Materials (`third_party/mdl/core/`).
+
+.PARAMETER SkipOptiX
+    Force OpenGL-only native build (`-DUC_ENABLE_OPTIX=OFF`) even if CUDA/OptiX SDK are present.
+
+.PARAMETER SkipTests
+    Skip post-build smoke/isolation verification tests.
+
+.EXAMPLE
+    .\bootstrap_deps.ps1
+
+.EXAMPLE
+    .\bootstrap_deps.ps1 -FromSource -NoCoreMdl
+#>
+
+[CmdletBinding()]
+param(
+    [switch]$FromSource,
+    [switch]$NoCoreMdl,
+    [switch]$SkipOptiX,
+    [switch]$SkipTests,
+    [string]$PythonNugetUrl = "https://www.nuget.org/api/v2/package/python/3.11.9",
+    [string]$SdkArchiveUrl = "https://github.com/aZubiii/USD_Composer/releases/download/sdk-v26.11-win64/usdcomposer-sdk-openusd26.11-usdmdl-win64.zip",
+    [string]$SdkArchiveSha256 = "",
+    [string]$MdlSdkUrl = "https://github.com/NVIDIA/MDL-SDK/releases/download/2026.0.2/mdl-sdk-2026.0.2-391700.2276-nt-x86-64.zip",
+    [string]$MdlSdkSha256 = "",
+    [string]$CoreMdlUrl = "https://github.com/NVIDIA-Omniverse/omni-core-materials/archive/refs/tags/v2.1.0.zip",
+    [string]$VcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.x64.exe",
+    [string]$CMakeGenerator = ""
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+Push-Location $RepoRoot
+
+function Invoke-IsolatedEnv {
+    $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Houdini|Side Effects|\\hfs') }) -join ';'
+    $env:PYTHONNOUSERSITE = "1"
+    $env:PYTHONPATH = ""
+    $env:OCIO = ""
+}
+
+function Verify-FileSha256 {
+    param([string]$FilePath, [string]$ExpectedSha256)
+    if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        Write-Warning "No SHA-256 checksum supplied for $FilePath; skipping digest verification."
+        return
+    }
+    $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToUpperInvariant()
+    $expected = $ExpectedSha256.Trim().ToUpperInvariant()
+    if ($actual -ne $expected) {
+        throw "SHA-256 mismatch for ${FilePath}: expected $expected, got $actual"
+    }
+    Write-Host "[OK] SHA-256 verified for $(Split-Path -Leaf $FilePath)" -ForegroundColor Green
+}
+
+function Get-DownloadFile {
+    param([string]$Url, [string]$OutFile, [string]$Sha256 = "")
+    Write-Host "[DL] Downloading $Url -> $OutFile" -ForegroundColor Cyan
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+    Verify-FileSha256 -FilePath $OutFile -ExpectedSha256 $Sha256
+}
+
+try {
+    Invoke-IsolatedEnv
+    $RuntimeDir = Join-Path $RepoRoot "runtime\python"
+    $PythonExe = Join-Path $RuntimeDir "python.exe"
+    $ThirdPartyDir = Join-Path $RepoRoot "third_party"
+    $OpenUsdDir = Join-Path $ThirdPartyDir "OpenUSD-SDK"
+    $UsdMdlDir = Join-Path $ThirdPartyDir "usd-mdl"
+    $MdlSdkDir = Join-Path $ThirdPartyDir "MDL-SDK-2026.0.2-391700.2276-nt-x86-64"
+    $CoreMdlDir = Join-Path $ThirdPartyDir "mdl\core"
+    $TmpDlDir = Join-Path ([System.IO.Path]::GetTempPath()) ("usdcomposer_bootstrap_" + $PID)
+    New-Item -ItemType Directory -Path $ThirdPartyDir, $TmpDlDir -Force | Out-Null
+
+    # ------------------------------------------------------------------
+    # 1. Portable Python 3.11 Runtime (with Include/ + libs/ for CMake)
+    # ------------------------------------------------------------------
+    if (-not (Test-Path -LiteralPath $PythonExe)) {
+        Write-Host "[1/8] Bootstrapping portable Python 3.11 into runtime\python\..." -ForegroundColor Yellow
+        $pyPkgZip = Join-Path $TmpDlDir "python311-nuget.zip"
+        Get-DownloadFile -Url $PythonNugetUrl -OutFile $pyPkgZip
+        $pyExtract = Join-Path $TmpDlDir "py_extract"
+        Expand-Archive -LiteralPath $pyPkgZip -DestinationPath $pyExtract -Force
+        $toolsDir = Join-Path $pyExtract "tools"
+        if (-not (Test-Path -LiteralPath (Join-Path $toolsDir "python.exe"))) {
+            throw "Downloaded Python archive did not contain tools\python.exe"
+        }
+        New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $toolsDir "*") -Destination $RuntimeDir -Recurse -Force
+    } else {
+        Write-Host "[1/8] Found Python runtime: $PythonExe" -ForegroundColor Green
+    }
+
+    # Ensure `import site` is active if a python311._pth file exists
+    Get-ChildItem -Path $RuntimeDir -Filter "*._pth" -ErrorAction SilentlyContinue | ForEach-Object {
+        $pthText = Get-Content -LiteralPath $_.FullName -Raw
+        if ($pthText -match '#import site') {
+            $pthText = $pthText -replace '#import site', 'import site'
+            Set-Content -LiteralPath $_.FullName -Value $pthText -Encoding ASCII
+        }
+    }
+
+    # Ensure pip is available
+    & $PythonExe -s -m pip --version 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "      Bootstrapping pip via ensurepip..."
+        & $PythonExe -s -m ensurepip --upgrade
+    }
+
+    # ------------------------------------------------------------------
+    # 2. Python Requirements (NEVER install PyPI usd-core!)
+    # ------------------------------------------------------------------
+    Write-Host "[2/8] Installing Python dependencies from requirements.txt..." -ForegroundColor Yellow
+    & $PythonExe -s -m pip show usd-core >$null 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        throw "Detected PyPI 'usd-core' in $RuntimeDir! Uninstall it (`python -m pip uninstall -y usd-core`) so custom OpenUSD ABI & usdMdl are preserved."
+    }
+    & $PythonExe -s -m pip install --no-user -r (Join-Path $RepoRoot "requirements.txt")
+    if ($LASTEXITCODE -ne 0) { throw "pip install failed." }
+
+    # ------------------------------------------------------------------
+    # 3. Clean Windows 11 C++ Runtime / OpenMP / Intel TBB Verification
+    #    - OpenUSD & usd_composer_native require MSVCP140*.dll, CONCRT140.dll,
+    #      and VCOMP140.DLL (OpenMP `/openmp`). On virgin Windows 11 machines
+    #      without Visual Studio installed, install vc_redist.x64.exe OR ensure
+    #      PySide6's VC++ DLLs aren't relied upon before `import PySide6`.
+    #    - Note on tbb12.dll ABI: OpenUSD bundles tbb12.dll 2021.12.0 while
+    #      pyoidn bundles tbb12.dll 2023.1.0. Never put pyoidn/oidn/bin ahead of
+    #      third_party/OpenUSD-SDK/bin in PATH; renderer/__init__.py isolates order.
+    # ------------------------------------------------------------------
+    Write-Host "[3/8] Checking VC++ 2015-2022 Runtime & OpenMP (VCOMP140.DLL)..." -ForegroundColor Yellow
+    $sys32 = [Environment]::GetFolderPath("System")
+    $needVcRedist = -not (
+        (Test-Path (Join-Path $sys32 "MSVCP140.dll")) -and
+        (Test-Path (Join-Path $sys32 "CONCRT140.dll")) -and
+        (Test-Path (Join-Path $sys32 "VCOMP140.DLL"))
+    )
+    if ($needVcRedist) {
+        Write-Warning "System VC++ / OpenMP runtime DLLs missing in System32. Downloading vc_redist.x64.exe..."
+        $vcExe = Join-Path $TmpDlDir "vc_redist.x64.exe"
+        Get-DownloadFile -Url $VcRedistUrl -OutFile $vcExe
+        Write-Host "      Running vc_redist.x64.exe /install /passive /norestart (elevation may be required)..."
+        Start-Process -FilePath $vcExe -ArgumentList "/install", "/passive", "/norestart" -Wait
+    } else {
+        Write-Host "      [OK] System MSVCP140/CONCRT140/VCOMP140 present." -ForegroundColor Green
+    }
+
+    # ------------------------------------------------------------------
+    # 4. OpenUSD v26.11 + MaterialX 1.39.5 + NVIDIA usd-mdl
+    # ------------------------------------------------------------------
+    $NeedUsdSdk = -not (Test-Path -LiteralPath (Join-Path $OpenUsdDir "pxrConfig.cmake"))
+    $NeedUsdMdl = -not (Test-Path -LiteralPath (Join-Path $UsdMdlDir "lib\cmake\usdMdl\usdMdlConfig.cmake"))
+
+    if ($NeedUsdSdk -or $NeedUsdMdl) {
+        if ($FromSource) {
+            Write-Host "[4/8] Building OpenUSD v26.11 (with MaterialX) + NVIDIA usd-mdl from source..." -ForegroundColor Yellow
+            $srcUsd = Join-Path $ThirdPartyDir "_build_openusd\OpenUSD"
+            if (-not (Test-Path -LiteralPath $srcUsd)) {
+                New-Item -ItemType Directory -Path (Split-Path $srcUsd) -Force | Out-Null
+                git clone --branch v26.11 --depth 1 https://github.com/PixarAnimationStudios/OpenUSD.git $srcUsd
+                if ($LASTEXITCODE -ne 0) { throw "Failed to clone OpenUSD v26.11" }
+            }
+            if ($NeedUsdSdk) {
+                & $PythonExe (Join-Path $srcUsd "build_scripts\build_usd.py") `
+                    --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --usd-imaging=OFF `
+                    $OpenUsdDir
+                if ($LASTEXITCODE -ne 0) { throw "OpenUSD source build failed." }
+            }
+            $srcMdlPlug = Join-Path $ThirdPartyDir "_build_usd_mdl\usd-mdl"
+            if (-not (Test-Path -LiteralPath $srcMdlPlug)) {
+                New-Item -ItemType Directory -Path (Split-Path $srcMdlPlug) -Force | Out-Null
+                git clone --depth 1 https://github.com/NVIDIA-Omniverse/usd-mdl.git $srcMdlPlug
+                if ($LASTEXITCODE -ne 0) { throw "Failed to clone NVIDIA usd-mdl" }
+                $patchFile = Join-Path $RepoRoot "patches\plugin_loader_distiller.patch"
+                if (Test-Path -LiteralPath $patchFile) {
+                    Push-Location $srcMdlPlug
+                    git apply $patchFile
+                    Pop-Location
+                }
+            }
+            if ($NeedUsdMdl) {
+                if (-not (Test-Path -LiteralPath (Join-Path $MdlSdkDir "include\mi\mdl_sdk.h"))) {
+                    throw "Building usd-mdl from source requires MDL SDK at $MdlSdkDir first."
+                }
+                $mdlPlugBuild = Join-Path $ThirdPartyDir "_build_usd_mdl\build"
+                $genArgs = if ($CMakeGenerator) { @("-G", $CMakeGenerator) } else { @() }
+                cmake -S $srcMdlPlug -B $mdlPlugBuild @genArgs -A x64 `
+                    "-Dpxr_DIR=$OpenUsdDir" "-DMDL_SDK_DIR=$MdlSdkDir" "-DCMAKE_INSTALL_PREFIX=$UsdMdlDir"
+                cmake --build $mdlPlugBuild --config Release
+                cmake --install $mdlPlugBuild --config Release
+                if ($LASTEXITCODE -ne 0) { throw "usd-mdl source build failed." }
+            }
+        } else {
+            Write-Host "[4/8] Downloading prebuilt OpenUSD 26.11 + MaterialX + usd-mdl SDK archive..." -ForegroundColor Yellow
+            $sdkZip = Join-Path $TmpDlDir "usdcomposer-sdk.zip"
+            Get-DownloadFile -Url $SdkArchiveUrl -OutFile $sdkZip -Sha256 $SdkArchiveSha256
+            Expand-Archive -LiteralPath $sdkZip -DestinationPath $ThirdPartyDir -Force
+        }
+    } else {
+        Write-Host "[4/8] Found OpenUSD-SDK and usd-mdl under third_party\." -ForegroundColor Green
+    }
+
+    # Dynamically generate relocatable openusd_sdk.pth
+    $PxrSite = Join-Path $OpenUsdDir "Lib\site-packages"
+    if (Test-Path -LiteralPath (Join-Path $PxrSite "pxr")) {
+        $SitePkgs = Join-Path $RuntimeDir "Lib\site-packages"
+        New-Item -ItemType Directory -Path $SitePkgs -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $SitePkgs "openusd_sdk.pth") -Value $PxrSite -Encoding UTF8
+        Write-Host "      [OK] Wrote relocatable openusd_sdk.pth -> $PxrSite" -ForegroundColor Green
+    } else {
+        Write-Warning "OpenUSD Python bindings not found at $PxrSite\pxr"
+    }
+
+    # Make prebuilt pxrConfig.cmake Python paths relocatable if pointing elsewhere
+    $pxrCfg = Join-Path $OpenUsdDir "pxrConfig.cmake"
+    if (Test-Path -LiteralPath $pxrCfg) {
+        $cfgRaw = Get-Content -LiteralPath $pxrCfg -Raw
+        $escapedPy = $PythonExe.Replace("\", "/")
+        if ($cfgRaw -notmatch [regex]::Escape($PythonExe) -and $cfgRaw -notmatch [regex]::Escape($escapedPy)) {
+            Write-Host "      Patching stale Python paths inside pxrConfig.cmake -> $PythonExe"
+            $cfgRaw = [regex]::Replace($cfgRaw, '\[\[[^\]]*python\.exe\]\]', "[[$PythonExe]]")
+            $pyLib = Join-Path $RuntimeDir "libs\python311.lib"
+            $pyInc = Join-Path $RuntimeDir "Include"
+            $cfgRaw = [regex]::Replace($cfgRaw, '\[\[[^\]]*python311\.lib\]\]', "[[$pyLib]]")
+            $cfgRaw = [regex]::Replace($cfgRaw, '\[\[[^\]]*runtime[/\\]python[/\\]Include\]\]', "[[$pyInc]]")
+            Set-Content -LiteralPath $pxrCfg -Value $cfgRaw -Encoding UTF8
+        }
+    }
+
+    # ------------------------------------------------------------------
+    # 5. NVIDIA MDL SDK 2026.0.2 & Optional Omni Core Materials 2.1.0
+    # ------------------------------------------------------------------
+    if (-not (Test-Path -LiteralPath (Join-Path $MdlSdkDir "include\mi\mdl_sdk.h"))) {
+        Write-Host "[5/8] Downloading NVIDIA MDL SDK 2026.0.2..." -ForegroundColor Yellow
+        $mdlZip = Join-Path $TmpDlDir "mdl-sdk.zip"
+        Get-DownloadFile -Url $MdlSdkUrl -OutFile $mdlZip -Sha256 $MdlSdkSha256
+        Expand-Archive -LiteralPath $mdlZip -DestinationPath $ThirdPartyDir -Force
+        # Remove CC-BY-ND documentation images per MDL SDK LICENSE_IMAGES.md
+        foreach ($img in @("doc\images\mdl_material_examples.jpg", "doc\images\mdl_local_coordinates.jpg", "doc\images\mdl_icon.png")) {
+            $imgPath = Join-Path $MdlSdkDir $img
+            if (Test-Path -LiteralPath $imgPath) { Remove-Item -LiteralPath $imgPath -Force }
+        }
+    } else {
+        Write-Host "[5/8] Found NVIDIA MDL SDK: $MdlSdkDir" -ForegroundColor Green
+    }
+
+    if (-not $NoCoreMdl) {
+        if (-not (Test-Path -LiteralPath (Join-Path $CoreMdlDir "Base"))) {
+            Write-Host "      Downloading NVIDIA Omni Core Materials v2.1.0 (use -NoCoreMdl to skip)..." -ForegroundColor Yellow
+            $cmZip = Join-Path $TmpDlDir "omni-core-materials.zip"
+            Get-DownloadFile -Url $CoreMdlUrl -OutFile $cmZip
+            $cmExtract = Join-Path $TmpDlDir "core_mdl_extract"
+            Expand-Archive -LiteralPath $cmZip -DestinationPath $cmExtract -Force
+            $srcSub = Get-ChildItem -Path $cmExtract -Directory | Select-Object -First 1
+            if ($null -ne $srcSub) {
+                $targetSrc = Join-Path $srcSub.FullName "mdl\core"
+                if (-not (Test-Path -LiteralPath $targetSrc)) { $targetSrc = $srcSub.FullName }
+                New-Item -ItemType Directory -Path $CoreMdlDir -Force | Out-Null
+                Copy-Item -Path (Join-Path $targetSrc "*") -Destination $CoreMdlDir -Recurse -Force
+            }
+        } else {
+            Write-Host "      [OK] Found Omni Core Materials: $CoreMdlDir" -ForegroundColor Green
+        }
+    } else {
+        Write-Host "      Skipping Omni Core Materials (-NoCoreMdl set)."
+    }
+
+    # ------------------------------------------------------------------
+    # 6. OptiX SDK 9.1.0 Detection & Native C++20/CUDA Release Build
+    #    (bc7enc_rdo is handled automatically via CMake FetchContent if missing)
+    # ------------------------------------------------------------------
+    Write-Host "[6/8] Detecting NVIDIA OptiX SDK & configuring native CMake build..." -ForegroundColor Yellow
+    $OptixSwitch = "ON"
+    if ($SkipOptiX) {
+        $OptixSwitch = "OFF"
+        Write-Host "      -SkipOptiX requested -> configuring OpenGL-only build (-DUC_ENABLE_OPTIX=OFF)."
+    } else {
+        $optixCand = $env:OPTIX_SDK_DIR
+        if (-not $optixCand) { $optixCand = $env:OptiX_INSTALL_DIR }
+        if (-not $optixCand) { $optixCand = "C:\ProgramData\NVIDIA Corporation\OptiX SDK 9.1.0" }
+        $hasNvcc = $null -ne (Get-Command nvcc -ErrorAction SilentlyContinue)
+        if (-not (Test-Path -LiteralPath (Join-Path $optixCand "include\optix.h")) -or -not $hasNvcc) {
+            $OptixSwitch = "OFF"
+            Write-Warning "OptiX SDK 9.1.0 ($optixCand) or CUDA nvcc not found; falling back to OpenGL-only build (-DUC_ENABLE_OPTIX=OFF). Install NVIDIA CUDA Toolkit 12.6+ and OptiX SDK 9.1.0 separately to enable RTX Path Tracing."
+        } else {
+            Write-Host "      [OK] OptiX SDK found at $optixCand; enabling RTX backend." -ForegroundColor Green
+        }
+    }
+
+    $BuildDir = Join-Path $RepoRoot "native\build"
+    $genArgs = if ($CMakeGenerator) { @("-G", $CMakeGenerator) } else { @() }
+    cmake -S (Join-Path $RepoRoot "native") -B $BuildDir @genArgs -A x64 `
+        "-DPython_EXECUTABLE=$PythonExe" `
+        "-DUC_ENABLE_OPTIX=$OptixSwitch"
+    if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
+
+    Write-Host "[7/8] Building usd_composer_native (Release)..." -ForegroundColor Yellow
+    cmake --build $BuildDir --config Release -- /m:4 /nr:false /v:minimal
+    if ($LASTEXITCODE -ne 0) { throw "CMake Release build failed." }
+
+    # ------------------------------------------------------------------
+    # 7. Isolated Smoke Verification
+    # ------------------------------------------------------------------
+    if (-not $SkipTests) {
+        Write-Host "[8/8] Running isolated smoke verification..." -ForegroundColor Yellow
+        & $PythonExe -s -B -X faulthandler -c "from pxr import Usd; import usd_composer.renderer.usd_composer_native as n; print('OpenUSD:', Usd.GetVersion(), Usd.__file__, 'OptiX:', n.has_optix_support(), 'MDL:', n.has_mdl_sdk(), 'MtlX:', n.mtlx_shadergen_available())"
+        if ($LASTEXITCODE -ne 0) { throw "Native import verification failed." }
+
+        if ((Test-Path -LiteralPath (Join-Path $CoreMdlDir "Base")) -and (Test-Path -LiteralPath (Join-Path $MdlSdkDir "include\mi\mdl_sdk.h"))) {
+            & $PythonExe -s -B -X faulthandler -m unittest tests.test_standalone_isolation -v
+            if ($LASTEXITCODE -ne 0) { throw "test_standalone_isolation failed." }
+        }
+    } else {
+        Write-Host "[8/8] Smoke tests skipped (-SkipTests)."
+    }
+
+    Write-Host "`nBootstrap complete. Start USD Composer with .\run_composer.bat" -ForegroundColor Green
+}
+finally {
+    if ($TmpDlDir -and (Test-Path -LiteralPath $TmpDlDir)) {
+        Remove-Item -LiteralPath $TmpDlDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Pop-Location
+}

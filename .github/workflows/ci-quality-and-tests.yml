@@ -1,0 +1,115 @@
+name: CI Quality, Compliance & Headless Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  static-and-compliance:
+    name: Static Lint & Repo Compliance Gate
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install lint & YAML tools
+        run: python -m pip install --upgrade pip ruff pyyaml
+
+      - name: Run Ruff static checks (undefined names & syntax)
+        run: ruff check usd_composer tests --select F821,E9
+
+      - name: Verify Python bytecode compilation
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path usd_composer, tests, scripts -Recurse -Filter *.py | ForEach-Object { $_.FullName }
+          python -s -B -m py_compile $files
+
+      - name: Run CI publishable size, binary, path & SVG guard
+        run: python -s -B scripts/ci_guard.py
+
+  build-and-headless-tests:
+    name: OpenGL-Only Native Build & Headless Suite
+    needs: static-and-compliance
+    runs-on: windows-latest
+    env:
+      PYTHONNOUSERSITE: "1"
+      OCIO: ""
+      QT_QPA_PLATFORM: offscreen
+      SDK_ARCHIVE_URL: ${{ vars.USDCOMPOSER_SDK_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup MSVC developer tools
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Install Python runtime dependencies (without usd-core)
+        run: |
+          python -m pip install --upgrade pip
+          python -s -m pip install -r requirements.txt
+
+      - name: Verify PyPI usd-core is absent
+        shell: pwsh
+        run: |
+          python -s -m pip show usd-core 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "PyPI usd-core must never be installed!" }
+
+      - name: Restore cached OpenUSD + MaterialX + usd-mdl SDK (if configured)
+        id: sdk-cache
+        if: env.SDK_ARCHIVE_URL != ''
+        uses: actions/cache@v4
+        with:
+          path: third_party
+          key: sdk-win64-${{ hashFiles('patches/plugin_loader_distiller.patch') }}
+
+      - name: Download prebuilt SDK archive (if URL configured and cache miss)
+        if: env.SDK_ARCHIVE_URL != '' && steps.sdk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path third_party -Force | Out-Null
+          $zip = "$env:RUNNER_TEMP\usdcomposer-sdk.zip"
+          Invoke-WebRequest -Uri $env:SDK_ARCHIVE_URL -OutFile $zip -UseBasicParsing
+          Expand-Archive -LiteralPath $zip -DestinationPath third_party -Force
+
+      - name: Link OpenUSD Python packages & build native extension (No OptiX)
+        if: hashFiles('third_party/OpenUSD-SDK/pxrConfig.cmake') != ''
+        shell: pwsh
+        run: |
+          $sitePkg = python -c "import site; print(site.getsitepackages()[0])"
+          $pxrSite = (Resolve-Path "third_party/OpenUSD-SDK/Lib/site-packages").Path
+          Set-Content -LiteralPath (Join-Path $sitePkg "openusd_sdk.pth") -Value $pxrSite -Encoding UTF8
+          $pyExe = (Get-Command python).Source
+          cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 `
+            "-DPython_EXECUTABLE=$pyExe" `
+            -DUC_ENABLE_OPTIX=OFF
+          cmake --build native/build --config Release -- /m:4 /nr:false /v:minimal
+
+      - name: Run headless icon & core tests (when OpenUSD SDK is available)
+        if: hashFiles('third_party/OpenUSD-SDK/pxrConfig.cmake') != ''
+        shell: pwsh
+        run: |
+          python -s -B -X faulthandler -m unittest tests.test_icons_clean tests.test_audit_q1_2_p1_fixes tests.test_audit_q1_3_observability -v
+
+      - name: Fallback native compile check without OpenUSD/OptiX SDK
+        if: hashFiles('third_party/OpenUSD-SDK/pxrConfig.cmake') == ''
+        shell: pwsh
+        run: |
+          $pyExe = (Get-Command python).Source
+          cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 `
+            "-DPython_EXECUTABLE=$pyExe" `
+            -DUC_ENABLE_OPTIX=OFF
+          cmake --build native/build --config Release -- /m:4 /nr:false /v:minimal
+          python -s -B -c "import usd_composer.renderer.usd_composer_native as n; print('Fallback module loaded; optix=', n.has_optix_support(), 'openusd=', n.has_openusd_support())"

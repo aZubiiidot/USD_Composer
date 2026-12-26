@@ -1,0 +1,100 @@
+name: Build Relocatable OpenUSD + MaterialX + usd-mdl SDK
+
+on:
+  workflow_dispatch:
+    inputs:
+      openusd_tag:
+        description: "Pixar OpenUSD Git tag to build"
+        required: true
+        default: "v26.11"
+      mdl_sdk_url:
+        description: "NVIDIA MDL SDK 2026.0.2 win-x86-64 release archive URL"
+        required: true
+        default: "https://github.com/NVIDIA/MDL-SDK/releases/download/2026.0.2/mdl-sdk-2026.0.2-391700.2276-nt-x86-64.zip"
+  push:
+    tags:
+      - "sdk-*"
+
+jobs:
+  build-sdk:
+    name: Build OpenUSD + MaterialX + usd-mdl (win64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout USD Composer
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup MSVC developer tools
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Install OpenUSD build script prerequisites
+        run: python -m pip install --upgrade pip PyOpenGL
+
+      - name: Clone & build OpenUSD with MaterialX
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.openusd_tag || 'v26.11' }}"
+          $work = "$env:RUNNER_TEMP\sdk_build"
+          New-Item -ItemType Directory -Path $work, "third_party/OpenUSD-SDK" -Force | Out-Null
+          git clone --branch $tag --depth 1 https://github.com/PixarAnimationStudios/OpenUSD.git "$work/OpenUSD"
+          $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path
+          python "$work/OpenUSD/build_scripts/build_usd.py" `
+            --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --usd-imaging=OFF `
+            $outUsd
+
+      - name: Fetch MDL SDK & build NVIDIA usd-mdl with patch
+        shell: pwsh
+        run: |
+          $work = "$env:RUNNER_TEMP\sdk_build"
+          $mdlUrl = "${{ github.event.inputs.mdl_sdk_url || 'https://github.com/NVIDIA/MDL-SDK/releases/download/2026.0.2/mdl-sdk-2026.0.2-391700.2276-nt-x86-64.zip' }}"
+          $mdlZip = "$work\mdl-sdk.zip"
+          Invoke-WebRequest -Uri $mdlUrl -OutFile $mdlZip -UseBasicParsing
+          Expand-Archive -LiteralPath $mdlZip -DestinationPath "$work\mdl" -Force
+          $mdlDir = (Get-ChildItem "$work\mdl" -Directory | Select-Object -First 1).FullName
+
+          git clone --depth 1 https://github.com/NVIDIA-Omniverse/usd-mdl.git "$work/usd-mdl"
+          Push-Location "$work/usd-mdl"
+          git apply "$env:GITHUB_WORKSPACE\patches\plugin_loader_distiller.patch"
+          Pop-Location
+
+          $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path
+          New-Item -ItemType Directory -Path "third_party/usd-mdl" -Force | Out-Null
+          $outMdlPlug = (Resolve-Path "third_party/usd-mdl").Path
+          cmake -S "$work/usd-mdl" -B "$work/usd-mdl-build" -G "Visual Studio 17 2022" -A x64 `
+            "-Dpxr_DIR=$outUsd" "-DMDL_SDK_DIR=$mdlDir" "-DCMAKE_INSTALL_PREFIX=$outMdlPlug"
+          cmake --build "$work/usd-mdl-build" --config Release
+          cmake --install "$work/usd-mdl-build" --config Release
+
+      - name: Make pxrConfig.cmake relocatable & package ZIP + SHA-256
+        shell: pwsh
+        run: |
+          $pxrCfg = "third_party/OpenUSD-SDK/pxrConfig.cmake"
+          if (Test-Path -LiteralPath $pxrCfg) {
+            $txt = Get-Content -LiteralPath $pxrCfg -Raw
+            $txt = [regex]::Replace($txt, '\[\[[^\]]*python\.exe\]\]', '[[]]')
+            $txt = [regex]::Replace($txt, '\[\[[^\]]*python311\.lib\]\]', '[[]]')
+            $txt = [regex]::Replace($txt, '\[\[[^\]]*Include\]\]', '[[]]')
+            Set-Content -LiteralPath $pxrCfg -Value $txt -Encoding UTF8
+          }
+          $pkgDir = "$env:RUNNER_TEMP\sdk_pkg"
+          New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+          $archive = "$pkgDir/usdcomposer-sdk-openusd26.11-usdmdl-win64.zip"
+          Compress-Archive -Path "third_party/OpenUSD-SDK", "third_party/usd-mdl" -DestinationPath $archive -Force
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  usdcomposer-sdk-openusd26.11-usdmdl-win64.zip" | Set-Content -LiteralPath "$archive.sha256" -Encoding ASCII
+
+      - name: Upload SDK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usdcomposer-sdk-win64
+          path: ${{ runner.TEMP }}/sdk_pkg/*
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/sdk-')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ runner.TEMP }}/sdk_pkg/*

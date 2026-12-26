@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <circle cx="12" cy="12" r="4.6" fill="#e3b23c"/>
+  <path d="M 10.39 7.68 A 4.6 4.6 0 0 0 16.32 13.61 A 4.23 4.23 0 0 1 10.39 7.68 Z" fill="#8c6614" fill-opacity="0.62"/>
+  <ellipse cx="10.44" cy="10.44" rx="1.93" ry="1.29" fill="#ffe394" fill-opacity="0.95"/>
+  <circle cx="10.25" cy="10.25" r="0.64" fill="#ffffff" fill-opacity="0.85"/>
+  <line x1="16.24" y1="16.24" x2="18.51" y2="18.51" stroke="#e3b23c" stroke-width="1.15" stroke-linecap="round"/>
+  <polygon points="19.64,19.64 16.45,18.86 18.86,16.45" fill="#ffe394"/>
+  <line x1="7.76" y1="16.24" x2="5.49" y2="18.51" stroke="#e3b23c" stroke-width="1.15" stroke-linecap="round"/>
+  <polygon points="4.36,19.64 5.14,16.45 7.55,18.86" fill="#ffe394"/>
+  <line x1="7.76" y1="7.76" x2="5.49" y2="5.49" stroke="#e3b23c" stroke-width="1.15" stroke-linecap="round"/>
+  <polygon points="4.36,4.36 7.55,5.14 5.14,7.55" fill="#ffe394"/>
+  <line x1="16.24" y1="7.76" x2="18.51" y2="5.49" stroke="#e3b23c" stroke-width="1.15" stroke-linecap="round"/>
+  <polygon points="19.64,4.36 18.86,7.55 16.45,5.14" fill="#ffe394"/>
+</svg>

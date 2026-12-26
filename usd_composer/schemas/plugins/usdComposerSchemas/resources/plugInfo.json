@@ -1,0 +1,24 @@
+{
+    "Plugins": [
+        {
+            "Info": {
+                "Types": {
+                    "UsdComposerAssetAPI": {
+                        "alias": {
+                            "UsdSchemaBase": "USDComposerAssetAPI"
+                        },
+                        "bases": [
+                            "UsdAPISchemaBase"
+                        ],
+                        "schemaIdentifier": "USDComposerAssetAPI",
+                        "schemaKind": "singleApplyAPI"
+                    }
+                }
+            },
+            "Name": "usdComposerSchemas",
+            "ResourcePath": ".",
+            "Root": ".",
+            "Type": "resource"
+        }
+    ]
+}

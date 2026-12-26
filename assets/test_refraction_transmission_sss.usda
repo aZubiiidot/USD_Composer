@@ -1,0 +1,314 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Camera "MainCam"
+    {
+        float focalLength = 42
+        double3 xformOp:translate = (0, 2.6, 9.2)
+        float3 xformOp:rotateXYZ = (-12, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Scope "Lights"
+    {
+        def DistantLight "KeySun"
+        {
+            color3f inputs:color = (1.0, 0.96, 0.90)
+            float inputs:intensity = 3.2
+            float inputs:angle = 2.0
+            float3 xformOp:rotateXYZ = (-35, -35, 0)
+            uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+        }
+
+        def SphereLight "BackWarmLight"
+        {
+            color3f inputs:color = (1.0, 0.78, 0.55)
+            float inputs:intensity = 18.0
+            float inputs:radius = 0.6
+            double3 xformOp:translate = (3.5, 2.2, -3.5)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def DomeLight "StudioSky"
+        {
+            color3f inputs:color = (0.72, 0.80, 0.95)
+            float inputs:intensity = 0.55
+        }
+    }
+
+    def Scope "StageProps"
+    {
+        def Mesh "Ground" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Materials/DarkSlate>
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 3, 2, 1]
+            normal3f[] normals = [(0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0)] (
+                interpolation = "vertex"
+            )
+            point3f[] points = [(-12, 0, -10), (12, 0, -10), (12, 0, 10), (-12, 0, 10)]
+        }
+
+        def Cube "BackStripeLeft" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Materials/StripeWarm>
+            double size = 1.0
+            double3 xformOp:translate = (-3.0, 1.5, -2.6)
+            float3 xformOp:scale = (3.6, 3.0, 0.25)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+
+        def Cube "BackStripeMid" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Materials/StripeCyan>
+            double size = 1.0
+            double3 xformOp:translate = (0.6, 1.5, -2.6)
+            float3 xformOp:scale = (3.6, 3.0, 0.25)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+
+        def Cube "BackStripeRight" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Materials/StripeGold>
+            double size = 1.0
+            double3 xformOp:translate = (4.2, 1.5, -2.6)
+            float3 xformOp:scale = (3.6, 3.0, 0.25)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+    }
+
+    def Scope "TestAssets"
+    {
+        def Sphere "ClearGlass_IOR15" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Materials/ClearGlassMat>
+            double radius = 0.85
+            double3 xformOp:translate = (-3.6, 0.85, 0.4)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Sphere "EmeraldGlass_BeerLambert" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Materials/EmeraldGlassMat>
+            double radius = 0.85
+            double3 xformOp:translate = (-1.6, 0.85, 0.4)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Cylinder "FrostedGlass_Rough" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            uniform token axis = "Y"
+            double radius = 0.65
+            double height = 1.7
+            rel material:binding = </World/Materials/FrostedGlassMat>
+            double3 xformOp:translate = (0.3, 0.85, 0.4)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Cube "ThinWindow_Amber" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            double size = 1.0
+            rel material:binding = </World/Materials/ThinWindowMat>
+            double3 xformOp:translate = (0.3, 1.2, 1.8)
+            float3 xformOp:scale = (1.6, 1.4, 0.04)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+
+        def Cone "WaxCone_SSS" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            uniform token axis = "Y"
+            double radius = 0.78
+            double height = 1.85
+            rel material:binding = </World/Materials/WaxSSSMat>
+            double3 xformOp:translate = (2.2, 0.925, 0.3)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Sphere "JadeOrb_OpenPBR_SSS" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            double radius = 0.82
+            rel material:binding = </World/Materials/JadeSSSMat>
+            double3 xformOp:translate = (4.1, 0.82, 0.3)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+
+    def Scope "Materials"
+    {
+        def Material "DarkSlate"
+        {
+            token outputs:surface.connect = </World/Materials/DarkSlate/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.16, 0.17, 0.19)
+                float inputs:roughness = 0.72
+                token outputs:surface
+            }
+        }
+
+        def Material "StripeWarm"
+        {
+            token outputs:surface.connect = </World/Materials/StripeWarm/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.85, 0.22, 0.18)
+                float inputs:roughness = 0.5
+                token outputs:surface
+            }
+        }
+
+        def Material "StripeCyan"
+        {
+            token outputs:surface.connect = </World/Materials/StripeCyan/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.15, 0.55, 0.85)
+                float inputs:roughness = 0.5
+                token outputs:surface
+            }
+        }
+
+        def Material "StripeGold"
+        {
+            token outputs:surface.connect = </World/Materials/StripeGold/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.90, 0.72, 0.18)
+                float inputs:roughness = 0.45
+                token outputs:surface
+            }
+        }
+
+        def Material "ClearGlassMat"
+        {
+            token outputs:mtlx:surface.connect = </World/Materials/ClearGlassMat/Surface.outputs:out>
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                float inputs:base = 1.0
+                color3f inputs:base_color = (1.0, 1.0, 1.0)
+                float inputs:specular = 1.0
+                float inputs:specular_IOR = 1.5
+                float inputs:specular_roughness = 0.02
+                float inputs:transmission = 1.0
+                color3f inputs:transmission_color = (0.98, 0.99, 1.0)
+                float inputs:transmission_depth = 0.0
+                token outputs:out
+            }
+        }
+
+        def Material "EmeraldGlassMat"
+        {
+            token outputs:mtlx:surface.connect = </World/Materials/EmeraldGlassMat/Surface.outputs:out>
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color = (1.0, 1.0, 1.0)
+                float inputs:specular_ior = 1.52
+                float inputs:specular_roughness = 0.03
+                float inputs:transmission_weight = 1.0
+                color3f inputs:transmission_color = (0.14, 0.88, 0.42)
+                float inputs:transmission_depth = 0.95
+                token outputs:out
+            }
+        }
+
+        def Material "FrostedGlassMat"
+        {
+            token outputs:mtlx:surface.connect = </World/Materials/FrostedGlassMat/Surface.outputs:out>
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.95, 0.98, 1.0)
+                float inputs:specular_IOR = 1.48
+                float inputs:specular_roughness = 0.24
+                float inputs:transmission = 1.0
+                color3f inputs:transmission_color = (0.68, 0.88, 1.0)
+                float inputs:transmission_depth = 1.5
+                token outputs:out
+            }
+        }
+
+        def Material "ThinWindowMat"
+        {
+            token outputs:mtlx:surface.connect = </World/Materials/ThinWindowMat/Surface.outputs:out>
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                bool inputs:thin_walled = 1
+                color3f inputs:base_color = (1.0, 1.0, 1.0)
+                float inputs:specular_IOR = 1.5
+                float inputs:specular_roughness = 0.04
+                float inputs:transmission = 1.0
+                color3f inputs:transmission_color = (0.98, 0.82, 0.45)
+                token outputs:out
+            }
+        }
+
+        def Material "WaxSSSMat"
+        {
+            token outputs:mtlx:surface.connect = </World/Materials/WaxSSSMat/Surface.outputs:out>
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.96, 0.72, 0.48)
+                float inputs:specular_IOR = 1.45
+                float inputs:specular_roughness = 0.32
+                float inputs:subsurface = 1.0
+                color3f inputs:subsurface_color = (0.96, 0.58, 0.34)
+                vector3f inputs:subsurface_radius = (1.8, 0.45, 0.18)
+                float inputs:subsurface_scale = 0.55
+                float inputs:subsurface_anisotropy = 0.25
+                token outputs:out
+            }
+        }
+
+        def Material "JadeSSSMat"
+        {
+            token outputs:mtlx:surface.connect = </World/Materials/JadeSSSMat/Surface.outputs:out>
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color = (0.24, 0.74, 0.50)
+                float inputs:specular_ior = 1.60
+                float inputs:specular_roughness = 0.20
+                float inputs:subsurface_weight = 1.0
+                color3f inputs:subsurface_color = (0.22, 0.76, 0.48)
+                float inputs:subsurface_radius = 0.85
+                color3f inputs:subsurface_radius_scale = (0.35, 1.15, 0.50)
+                float inputs:subsurface_scatter_anisotropy = 0.30
+                token outputs:out
+            }
+        }
+    }
+}

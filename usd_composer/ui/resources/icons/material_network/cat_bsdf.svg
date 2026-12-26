@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <line x1="3.4" y1="18.2" x2="20.6" y2="18.2" stroke="#e2e6ec" stroke-width="1.15" stroke-linecap="round"/>
+  <path d="M 6.0 18.2 A 6.0 6.0 0 0 1 18.0 18.2 Z" fill="#1c5439" fill-opacity="0.45"/>
+  <path d="M 12.0 18.2 L 17.6 5.2 C 20.0 7.0 20.0 11.4 16.8 14.8 C 15.0 16.6 13.4 17.6 12.0 18.2 Z" fill="#3fa371" fill-opacity="0.65" stroke="#8ce0b3" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="4.4" y1="6.4" x2="12" y2="18.2" stroke="#ffe394" stroke-width="1.15" stroke-linecap="round" stroke-dasharray="2.0 1.6"/>
+  <line x1="12" y1="18.2" x2="18.4" y2="6" stroke="#ffe394" stroke-width="1.15" stroke-linecap="round"/>
+  <polygon points="19.4,4.2 16.4,5.8 19.6,7.6" fill="#ffe394"/>
+</svg>
