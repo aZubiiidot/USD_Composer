@@ -182,7 +182,7 @@ try {
             }
             if ($NeedUsdSdk) {
                 & $PythonExe (Join-Path $srcUsd "build_scripts\build_usd.py") `
-                    --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --usd-imaging=OFF `
+                    --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --no-usdview --build-shared --build-variant release `
                     $OpenUsdDir
                 if ($LASTEXITCODE -ne 0) { throw "OpenUSD source build failed." }
             }

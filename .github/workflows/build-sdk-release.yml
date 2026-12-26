@@ -46,7 +46,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path
           python "$work/OpenUSD/build_scripts/build_usd.py" `
-            --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --usd-imaging=OFF `
+            --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --no-usdview --build-shared --build-variant release `
             $outUsd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
