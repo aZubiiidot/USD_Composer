@@ -41,10 +41,12 @@ jobs:
           $work = "$env:RUNNER_TEMP\sdk_build"
           New-Item -ItemType Directory -Path $work, "third_party/OpenUSD-SDK" -Force | Out-Null
           git clone --branch $tag --depth 1 https://github.com/PixarAnimationStudios/OpenUSD.git "$work/OpenUSD"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path
           python "$work/OpenUSD/build_scripts/build_usd.py" `
             --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --usd-imaging=OFF `
             $outUsd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Fetch MDL SDK & build NVIDIA usd-mdl with patch
         shell: pwsh
@@ -57,17 +59,23 @@ jobs:
           $mdlDir = (Get-ChildItem "$work\mdl" -Directory | Select-Object -First 1).FullName
 
           git clone --depth 1 https://github.com/NVIDIA-Omniverse/usd-mdl.git "$work/usd-mdl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location "$work/usd-mdl"
           git apply "$env:GITHUB_WORKSPACE\patches\plugin_loader_distiller.patch"
+          $applyRc = $LASTEXITCODE
           Pop-Location
+          if ($applyRc -ne 0) { exit $applyRc }
 
           $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path
           New-Item -ItemType Directory -Path "third_party/usd-mdl" -Force | Out-Null
           $outMdlPlug = (Resolve-Path "third_party/usd-mdl").Path
           cmake -S "$work/usd-mdl" -B "$work/usd-mdl-build" -G "Visual Studio 17 2022" -A x64 `
             "-Dpxr_DIR=$outUsd" "-DMDL_SDK_DIR=$mdlDir" "-DCMAKE_INSTALL_PREFIX=$outMdlPlug"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build "$work/usd-mdl-build" --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --install "$work/usd-mdl-build" --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Make pxrConfig.cmake relocatable & package ZIP + SHA-256
         shell: pwsh
