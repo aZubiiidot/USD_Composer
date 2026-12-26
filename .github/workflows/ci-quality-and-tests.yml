@@ -101,7 +101,7 @@ jobs:
           $pxrSite = (Resolve-Path "third_party/OpenUSD-SDK/Lib/site-packages").Path
           Set-Content -LiteralPath (Join-Path $sitePkg "openusd_sdk.pth") -Value $pxrSite -Encoding UTF8
           $pyExe = (Get-Command python).Source
-          cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 `
+          cmake -S native -B native/build -A x64 `
             "-DPython_EXECUTABLE=$pyExe" `
             -DUC_ENABLE_OPTIX=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -119,7 +119,7 @@ jobs:
         shell: pwsh
         run: |
           $pyExe = (Get-Command python).Source
-          cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 `
+          cmake -S native -B native/build -A x64 `
             "-DPython_EXECUTABLE=$pyExe" `
             -DUC_ENABLE_OPTIX=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

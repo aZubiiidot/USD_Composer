@@ -34,7 +34,7 @@ It runs as an isolated native desktop application built on **Python 3.11 / PySid
 ### Prerequisites
 
 1. **Windows 10 / 11 (64-bit)**
-2. **Visual Studio 2022** with the **Desktop development with C++** workload and Windows 10/11 SDK
+2. **Visual Studio 2022 or 2026** with the **Desktop development with C++** workload and Windows 10/11 SDK
 3. **CMake `>= 3.24`** and **Git** on `PATH`
 4. *(Optional — required only for the RTX Path Tracer backend)*:
    - **NVIDIA CUDA Toolkit `12.6+`**
@@ -74,7 +74,7 @@ Or configure CMake directly with `-DUC_ENABLE_OPTIX=OFF`:
 ```powershell
 $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Houdini|Side Effects') }) -join ';'
 $env:PYTHONNOUSERSITE = "1"; $env:PYTHONPATH = ""; $env:OCIO = ""
-cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 -DPython_EXECUTABLE="$PWD\runtime\python\python.exe" -DUC_ENABLE_OPTIX=OFF
+cmake -S native -B native/build -A x64 -DPython_EXECUTABLE="$PWD\runtime\python\python.exe" -DUC_ENABLE_OPTIX=OFF
 cmake --build native/build --config Release
 ```
 
@@ -83,7 +83,7 @@ cmake --build native/build --config Release
 ```powershell
 $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Houdini|Side Effects') }) -join ';'
 $env:PYTHONNOUSERSITE = "1"; $env:PYTHONPATH = ""; $env:OCIO = ""
-cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 -DPython_EXECUTABLE="$PWD\runtime\python\python.exe" -DUC_ENABLE_OPTIX=ON
+cmake -S native -B native/build -A x64 -DPython_EXECUTABLE="$PWD\runtime\python\python.exe" -DUC_ENABLE_OPTIX=ON
 cmake --build native/build --config Release -- /m:4 /nr:false /v:minimal
 ```
 

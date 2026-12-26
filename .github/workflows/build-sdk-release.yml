@@ -69,7 +69,7 @@ jobs:
           $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path
           New-Item -ItemType Directory -Path "third_party/usd-mdl" -Force | Out-Null
           $outMdlPlug = (Resolve-Path "third_party/usd-mdl").Path
-          cmake -S "$work/usd-mdl" -B "$work/usd-mdl-build" -G "Visual Studio 17 2022" -A x64 `
+          cmake -S "$work/usd-mdl" -B "$work/usd-mdl-build" -A x64 `
             "-Dpxr_DIR=$outUsd" "-DMDL_SDK_DIR=$mdlDir" "-DCMAKE_INSTALL_PREFIX=$outMdlPlug"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build "$work/usd-mdl-build" --config Release
