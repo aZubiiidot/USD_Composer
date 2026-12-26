@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Optional, Set, List, Tuple
+from typing import Any, Optional, Set, List, Tuple
 import numpy as np
 import OpenGL
 OpenGL.ERROR_CHECKING = False
@@ -32,7 +32,7 @@ from usd_composer.renderer import UsdStageGLRenderer
 from usd_composer.renderer.dirty_tracker import DirtyBits, StageDeltaTracker
 from usd_composer.renderer.pathtracer import GPUPathTracer
 from usd_composer.ui.viewport.camera_controller import CameraController
-from usd_composer.ui.viewport.gizmo import TransformGizmo, GizmoMode
+from usd_composer.ui.viewport.gizmo import CoordSpace, TransformGizmo, GizmoMode
 from usd_composer.ui.viewport.hud_overlays import HudOverlayMixin
 from usd_composer.ui.viewport.toolbar_menus import ToolbarMenusMixin
 from usd_composer.ui.viewport.gizmo_interaction import GizmoInteractionMixin
@@ -1507,15 +1507,37 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                 )
                 world_to_parent = getattr(self, "_gizmo_world_to_parent", Gf.Matrix4d(1.0))
 
+                def _safe_norm(vec: Gf.Vec3d, fallback: Gf.Vec3d) -> Gf.Vec3d:
+                    ln = vec.GetLength()
+                    return (vec / ln) if ln > 1e-4 else fallback
+
+                def _unwrap_euler_xyz(rot: Gf.Rotation, ref: Gf.Vec3d) -> Gf.Vec3d:
+                    decomp = rot.Decompose(Gf.Vec3d.ZAxis(), Gf.Vec3d.YAxis(), Gf.Vec3d.XAxis())
+                    c1 = (float(decomp[2]), float(decomp[1]), float(decomp[0]))
+                    c2 = (float(decomp[2]) + 180.0, 180.0 - float(decomp[1]), float(decomp[0]) + 180.0)
+                    best = c1
+                    best_dist = float("inf")
+                    ref_t = (float(ref[0]), float(ref[1]), float(ref[2]))
+                    for cand in (c1, c2):
+                        unwrapped = []
+                        dist = 0.0
+                        for val, r_val in zip(cand, ref_t):
+                            u = val + 360.0 * round((r_val - val) / 360.0)
+                            unwrapped.append(u)
+                            d_err = u - r_val
+                            dist += d_err * d_err
+                        if dist < best_dist:
+                            best_dist = dist
+                            best = (unwrapped[0], unwrapped[1], unwrapped[2])
+                    return Gf.Vec3d(best[0], best[1], best[2])
+
                 if self.gizmo.active_axis == "CENTER":
-                    cam_dir = (self.camera.target - self.camera.get_eye_position()).GetNormalized()
-                    parent_dir = world_to_parent.TransformDir(cam_dir).GetNormalized()
-                    if parent_dir.GetLengthSq() < 1e-8:
-                        parent_dir = cam_dir
+                    cam_dir = _safe_norm(self.camera.target - self.camera.get_eye_position(), Gf.Vec3d.ZAxis())
+                    parent_dir = _safe_norm(world_to_parent.TransformDir(cam_dir), cam_dir)
                     delta_rot = Gf.Rotation(parent_dir, deg_delta)
                     new_rot = rot_init * delta_rot
-                    decomp = new_rot.Decompose(Gf.Vec3d.ZAxis(), Gf.Vec3d.YAxis(), Gf.Vec3d.XAxis())
-                    self._gizmo_current_rot = Gf.Vec3d(decomp[2], decomp[1], decomp[0])
+                    ref_rot = getattr(self, "_gizmo_current_rot", start_rot)
+                    self._gizmo_current_rot = _unwrap_euler_xyz(new_rot, ref_rot)
                 elif self.gizmo.active_axis in ("X", "Y", "Z"):
                     ax_vec = {
                         "X": Gf.Vec3d.XAxis(),
@@ -1524,13 +1546,14 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                     }[self.gizmo.active_axis]
                     if self.gizmo.coord_space == CoordSpace.LOCAL:
                         new_rot = Gf.Rotation(ax_vec, deg_delta) * rot_init
+                        aligned = True
                     else:
-                        parent_ax = world_to_parent.TransformDir(ax_vec).GetNormalized()
-                        if parent_ax.GetLengthSq() < 1e-8:
-                            parent_ax = ax_vec
+                        parent_ax = _safe_norm(world_to_parent.TransformDir(ax_vec), ax_vec)
                         new_rot = rot_init * Gf.Rotation(parent_ax, deg_delta)
-                    decomp = new_rot.Decompose(Gf.Vec3d.ZAxis(), Gf.Vec3d.YAxis(), Gf.Vec3d.XAxis())
-                    self._gizmo_current_rot = Gf.Vec3d(decomp[2], decomp[1], decomp[0])
+                        aligned = abs(Gf.Dot(parent_ax, ax_vec) - 1.0) < 1e-4
+                    prev_rot = getattr(self, "_gizmo_current_rot", start_rot)
+                    ref_rot = (start_rot + ax_vec * deg_delta) if aligned else prev_rot
+                    self._gizmo_current_rot = _unwrap_euler_xyz(new_rot, ref_rot)
             elif self.gizmo.mode == GizmoMode.SCALE:
                 factor = max(0.01, 1.0 + float(dx - dy) * 0.01)
                 if self.gizmo.snap_enabled and self.gizmo.snap_scale > 0:

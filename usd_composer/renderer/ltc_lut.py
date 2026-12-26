@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import zlib
-from typing import Tuple
+from typing import Dict, Optional, Tuple
 import numpy as np
 from OpenGL import GL
 

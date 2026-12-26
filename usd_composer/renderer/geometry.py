@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import ctypes
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from OpenGL import GL
 from pxr import Gf

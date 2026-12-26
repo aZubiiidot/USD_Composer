@@ -2,7 +2,7 @@
 NodeGraph data model for USD Composer.
 """
 
-from typing import Dict, List, Optional, Set, Callable, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Set, Callable, Tuple, TYPE_CHECKING
 if TYPE_CHECKING:
     from usd_composer.nodes.base import BaseNode
 

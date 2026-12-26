@@ -6,7 +6,7 @@ and syncs selection with ASCII Inspector.
 """
 
 import os
-from typing import Optional, Set
+from typing import Dict, Optional, Set, Tuple
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
