@@ -122,6 +122,7 @@ target_include_directories(usd_composer_native PRIVATE
 )
 
 if(WIN32)
+    target_compile_definitions(usd_composer_native PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(usd_composer_native PRIVATE opengl32)
 endif()
 
