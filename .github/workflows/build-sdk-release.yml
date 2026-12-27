@@ -58,6 +58,7 @@ jobs:
           $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path
           python "$work/OpenUSD/build_scripts/build_usd.py" `
             --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --no-usdview --build-shared --build-variant release `
+            --build "$work/usd_build" --src "$work/usd_src" `
             $outUsd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -118,12 +119,21 @@ jobs:
       - name: Make pxrConfig.cmake & pxrTargets.cmake relocatable and package ZIP + SHA-256
         shell: pwsh
         run: |
+          # Strip intermediate build_usd.py directories and CMake install scripts before packaging
+          foreach ($staleDir in @("third_party/OpenUSD-SDK/build", "third_party/OpenUSD-SDK/src")) {
+            if (Test-Path -LiteralPath $staleDir) {
+              Remove-Item -LiteralPath $staleDir -Recurse -Force
+            }
+          }
+          Get-ChildItem -Path "third_party/OpenUSD-SDK", "third_party/usd-mdl" -Recurse -Filter "cmake_install.cmake" |
+            Remove-Item -Force
+
           $pxrCfg = "third_party/OpenUSD-SDK/pxrConfig.cmake"
           if (Test-Path -LiteralPath $pxrCfg) {
             $txt = Get-Content -LiteralPath $pxrCfg -Raw
-            $txt = [regex]::Replace($txt, '\[\[[^\]]*python\.exe\]\]', '[[]]')
-            $txt = [regex]::Replace($txt, '\[\[[^\]]*python311\.lib\]\]', '[[]]')
-            $txt = [regex]::Replace($txt, '(?i)\[\[[^\]]*[\\/]include\]\]', '[[]]')
+            $txt = [regex]::Replace($txt, '(?i)\[\[[^\]]*python[^\]]*\.exe\]\]', '[[]]')
+            $txt = [regex]::Replace($txt, '(?i)\[\[[^\]]*python[^\]]*\.lib\]\]', '[[]]')
+            $txt = [regex]::Replace($txt, '(?i)\[\[[^\]]*[/\\]include\]\]', '[[]]')
             $txt = [regex]::Replace($txt, '(?i)\[\[[^\]]*[/\\]lib[/\\]cmake[/\\]MaterialX\]\]', { param($m) '[[${PXR_CMAKE_DIR}/lib/cmake/MaterialX]]' })
             $txt = [regex]::Replace($txt, '(?i)"[A-Za-z]:[/\\][^"]*[/\\]include"', { param($m) '"${PXR_CMAKE_DIR}/include"' })
             if ($txt -notmatch 'TBB_DIR' -and $txt -match 'find_dependency\(TBB') {
@@ -138,12 +148,14 @@ jobs:
             $t = [regex]::Replace($t, 'INTERFACE_SYSTEM_INCLUDE_DIRECTORIES\s+"[A-Za-z]:[/\\][^"]+"', { param($m) 'INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${Python3_INCLUDE_DIRS}"' })
             Set-Content -LiteralPath $pxrTargets -Value $t -Encoding UTF8
           }
-          $leaks = Get-ChildItem -Path "third_party/OpenUSD-SDK", "third_party/usd-mdl" -Recurse -Filter "*.cmake" |
+          $leaks = @(Get-ChildItem -Path "third_party/OpenUSD-SDK", "third_party/usd-mdl" -Recurse -Filter "*.cmake" |
             Select-String -Pattern '(?<![A-Za-z0-9_])[A-Za-z]:[/\\]' |
-            Where-Object { $_.Line -notmatch '^\s*#' }
-          if ($leaks) {
-            $leaks | ForEach-Object { Write-Error "$($_.Filename):$($_.LineNumber): $($_.Line)" }
-            throw "Absolute drive paths remain in packaged CMake config files!"
+            Where-Object { $_.Line -notmatch '^\s*#' })
+          if ($leaks.Count -gt 0) {
+            foreach ($lk in $leaks) {
+              Write-Output ("LEAK {0}:{1}: {2}" -f $lk.Path, $lk.LineNumber, $lk.Line.Trim())
+            }
+            throw "Absolute drive paths remain in packaged CMake config files ($($leaks.Count) match(es))!"
           }
           $pkgDir = "$env:RUNNER_TEMP\sdk_pkg"
           New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null

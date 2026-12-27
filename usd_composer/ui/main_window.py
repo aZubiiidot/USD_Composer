@@ -68,6 +68,7 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
         super().__init__(parent)
         self._busy_stack = []
         self._skip_close_save_prompt: bool = False
+        self._in_event_filter_forward: bool = False
         self._busy_begin_sig.connect(self._on_busy_begin_gui, Qt.QueuedConnection)
         self._busy_update_sig.connect(self._on_busy_update_gui, Qt.QueuedConnection)
         self._busy_end_sig.connect(self._on_busy_end_gui, Qt.QueuedConnection)
@@ -691,6 +692,8 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
         super().keyPressEvent(event)
 
     def eventFilter(self, watched, event):
+        if getattr(self, "_in_event_filter_forward", False):
+            return False
         if event.type() != QEvent.KeyPress:
             return False
         if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
@@ -774,8 +777,21 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
                             break
 
             if target_focus is not None and shiboken6.isValid(target_focus) and target_focus != fw:
+                effective_target = target_focus.focusProxy() or target_focus
+                if (
+                    target_focus is watched
+                    or effective_target is watched
+                    or effective_target == fw
+                    or (fw is not None and shiboken6.isValid(fw) and target_focus.isAncestorOf(fw))
+                ):
+                    return super().eventFilter(watched, event)
+
                 target_focus.setFocus(Qt.MouseFocusReason)
-                QApplication.sendEvent(target_focus, event)
+                self._in_event_filter_forward = True
+                try:
+                    QApplication.sendEvent(target_focus, event)
+                finally:
+                    self._in_event_filter_forward = False
                 return True
 
         return super().eventFilter(watched, event)
