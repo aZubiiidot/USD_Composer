@@ -42,7 +42,8 @@ param(
     [string]$SdkArchiveSha256 = "31fd1129a178db47f352edf5df5fa7c8a9063242eb90ce58cbee0ce4c1adb1f0",
     [string]$MdlSdkUrl = "https://github.com/NVIDIA/MDL-SDK/releases/download/2026.0.2/mdl-sdk-2026.0.2-391700.2276-nt-x86-64.zip",
     [string]$MdlSdkSha256 = "",
-    [string]$CoreMdlUrl = "https://github.com/NVIDIA-Omniverse/omni-core-materials/archive/refs/tags/v2.1.0.zip",
+    [string]$CoreMdlUrl = "https://github.com/aZubiiidot/USD_Composer/releases/download/sdk-openusd-26.11-win64/omni-core-materials-2.1.0.zip",
+    [string]$CoreMdlSha256 = "1014e511c1f26d76c1ec99b4c011a8423e8fa79b1414e4df0b3332c657411cc2",
     [string]$VcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.x64.exe",
     [string]$CMakeGenerator = ""
 )
@@ -331,13 +332,25 @@ try {
             Write-Host "      Downloading NVIDIA Omni Core Materials v2.1.0 (use -NoCoreMdl to skip)..." -ForegroundColor Yellow
             try {
                 $cmZip = Join-Path $TmpDlDir "omni-core-materials.zip"
-                Get-DownloadFile -Url $CoreMdlUrl -OutFile $cmZip
+                Get-DownloadFile -Url $CoreMdlUrl -OutFile $cmZip -Sha256 $CoreMdlSha256
                 $cmExtract = Join-Path $TmpDlDir "core_mdl_extract"
                 Expand-Archive -LiteralPath $cmZip -DestinationPath $cmExtract -Force
-                $srcSub = Get-ChildItem -Path $cmExtract -Directory | Select-Object -First 1
-                if ($null -ne $srcSub) {
-                    $targetSrc = Join-Path $srcSub.FullName "mdl\core"
-                    if (-not (Test-Path -LiteralPath $targetSrc)) { $targetSrc = $srcSub.FullName }
+                $targetSrc = $null
+                if (Test-Path -LiteralPath (Join-Path $cmExtract "Base")) {
+                    $targetSrc = $cmExtract
+                } else {
+                    $srcSub = Get-ChildItem -Path $cmExtract -Directory | Select-Object -First 1
+                    if ($null -ne $srcSub) {
+                        if (Test-Path -LiteralPath (Join-Path $srcSub.FullName "Base")) {
+                            $targetSrc = $srcSub.FullName
+                        } elseif (Test-Path -LiteralPath (Join-Path $srcSub.FullName "mdl\core\Base")) {
+                            $targetSrc = Join-Path $srcSub.FullName "mdl\core"
+                        } else {
+                            $targetSrc = $srcSub.FullName
+                        }
+                    }
+                }
+                if ($targetSrc) {
                     New-Item -ItemType Directory -Path $CoreMdlDir -Force | Out-Null
                     Copy-Item -Path (Join-Path $targetSrc "*") -Destination $CoreMdlDir -Recurse -Force
                 }
