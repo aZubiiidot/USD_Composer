@@ -37,7 +37,7 @@ bool OptixInteropSession::ensure_restir_buffers(uint32_t width, uint32_t height,
     const size_t di_bytes = npix * sizeof(ReSTIRDIReservoir);
     const size_t gi_bytes = npix * sizeof(ReSTIRGIReservoir);
     const size_t sf_bytes = npix * sizeof(ReSTIRSurface);
-    const size_t f4_bytes = npix * sizeof(float4);
+    const size_t h4_bytes = npix * sizeof(ushort4);
 
     void* p_di_init = nullptr; void* p_di0 = nullptr; void* p_di1 = nullptr;
     void* p_gi_init = nullptr; void* p_gi0 = nullptr; void* p_gi1 = nullptr;
@@ -50,8 +50,8 @@ bool OptixInteropSession::ensure_restir_buffers(uint32_t width, uint32_t height,
         || cudaMalloc(&p_gi0, gi_bytes) != cudaSuccess
         || cudaMalloc(&p_gi1, gi_bytes) != cudaSuccess
         || cudaMalloc(&p_sf, sf_bytes) != cudaSuccess
-        || cudaMalloc(&p_demod, f4_bytes) != cudaSuccess
-        || cudaMalloc(&p_spec, f4_bytes) != cudaSuccess) {
+        || cudaMalloc(&p_demod, h4_bytes) != cudaSuccess
+        || cudaMalloc(&p_spec, h4_bytes) != cudaSuccess) {
         if (p_di_init) cudaFree(p_di_init);
         if (p_di0) cudaFree(p_di0);
         if (p_di1) cudaFree(p_di1);
@@ -83,8 +83,8 @@ bool OptixInteropSession::ensure_restir_buffers(uint32_t width, uint32_t height,
     cudaMemsetAsync(p_gi0, 0, gi_bytes, st);
     cudaMemsetAsync(p_gi1, 0, gi_bytes, st);
     cudaMemsetAsync(p_sf, 0, sf_bytes, st);
-    cudaMemsetAsync(p_demod, 0, f4_bytes, st);
-    cudaMemsetAsync(p_spec, 0, f4_bytes, st);
+    cudaMemsetAsync(p_demod, 0, h4_bytes, st);
+    cudaMemsetAsync(p_spec, 0, h4_bytes, st);
 
     restir_w_ = width;
     restir_h_ = height;
@@ -113,20 +113,20 @@ bool OptixInteropSession::ensure_svgf_buffers(uint32_t width, uint32_t height, s
     free_svgf_buffers();
 
     const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
-    const size_t f4_bytes = npix * sizeof(float4);
+    const size_t h4_bytes = npix * sizeof(ushort4);
     const size_t f2_bytes = npix * sizeof(float2);
 
     void* p_hi0 = nullptr; void* p_hi1 = nullptr;
     void* p_hm0 = nullptr; void* p_hm1 = nullptr;
     void* p_pg0 = nullptr; void* p_pg1 = nullptr;
     void* p_out = nullptr;
-    if (cudaMalloc(&p_hi0, f4_bytes) != cudaSuccess
-        || cudaMalloc(&p_hi1, f4_bytes) != cudaSuccess
+    if (cudaMalloc(&p_hi0, h4_bytes) != cudaSuccess
+        || cudaMalloc(&p_hi1, h4_bytes) != cudaSuccess
         || cudaMalloc(&p_hm0, f2_bytes) != cudaSuccess
         || cudaMalloc(&p_hm1, f2_bytes) != cudaSuccess
-        || cudaMalloc(&p_pg0, f4_bytes) != cudaSuccess
-        || cudaMalloc(&p_pg1, f4_bytes) != cudaSuccess
-        || cudaMalloc(&p_out, f4_bytes) != cudaSuccess) {
+        || cudaMalloc(&p_pg0, h4_bytes) != cudaSuccess
+        || cudaMalloc(&p_pg1, h4_bytes) != cudaSuccess
+        || cudaMalloc(&p_out, h4_bytes) != cudaSuccess) {
         if (p_hi0) cudaFree(p_hi0);
         if (p_hi1) cudaFree(p_hi1);
         if (p_hm0) cudaFree(p_hm0);
@@ -147,13 +147,13 @@ bool OptixInteropSession::ensure_svgf_buffers(uint32_t width, uint32_t height, s
     d_svgf_out_ = reinterpret_cast<CUdeviceptr>(p_out);
 
     cudaStream_t st = ctx_.stream();
-    cudaMemsetAsync(p_hi0, 0, f4_bytes, st);
-    cudaMemsetAsync(p_hi1, 0, f4_bytes, st);
+    cudaMemsetAsync(p_hi0, 0, h4_bytes, st);
+    cudaMemsetAsync(p_hi1, 0, h4_bytes, st);
     cudaMemsetAsync(p_hm0, 0, f2_bytes, st);
     cudaMemsetAsync(p_hm1, 0, f2_bytes, st);
-    cudaMemsetAsync(p_pg0, 0, f4_bytes, st);
-    cudaMemsetAsync(p_pg1, 0, f4_bytes, st);
-    cudaMemsetAsync(p_out, 0, f4_bytes, st);
+    cudaMemsetAsync(p_pg0, 0, h4_bytes, st);
+    cudaMemsetAsync(p_pg1, 0, h4_bytes, st);
+    cudaMemsetAsync(p_out, 0, h4_bytes, st);
     svgf_w_ = width;
     svgf_h_ = height;
     return true;
@@ -186,15 +186,16 @@ void OptixInteropSession::release_transient_buffers() {
 size_t OptixInteropSession::aov_vram_bytes() const {
     size_t total = 0;
     if (d_color_ && aov_w_ > 0 && aov_h_ > 0) {
-        total += static_cast<size_t>(aov_w_) * static_cast<size_t>(aov_h_) * sizeof(float4) * 5u;
+        const size_t npix = static_cast<size_t>(aov_w_) * static_cast<size_t>(aov_h_);
+        total += npix * (sizeof(float4) * 3u + sizeof(ushort4) + sizeof(uint2));
     }
     if (d_di_init_ && restir_w_ > 0 && restir_h_ > 0) {
         const size_t npix = static_cast<size_t>(restir_w_) * static_cast<size_t>(restir_h_);
-        total += npix * (sizeof(ReSTIRDIReservoir) * 3u + sizeof(ReSTIRGIReservoir) * 3u + sizeof(ReSTIRSurface) + sizeof(float4) * 2u);
+        total += npix * (sizeof(ReSTIRDIReservoir) * 3u + sizeof(ReSTIRGIReservoir) * 3u + sizeof(ReSTIRSurface) + sizeof(ushort4) * 2u);
     }
     if (d_svgf_out_ && svgf_w_ > 0 && svgf_h_ > 0) {
         const size_t npix = static_cast<size_t>(svgf_w_) * static_cast<size_t>(svgf_h_);
-        total += npix * (sizeof(float4) * 5u + sizeof(float2) * 2u);
+        total += npix * (sizeof(ushort4) * 5u + sizeof(float2) * 2u);
     }
     return total;
 }
@@ -238,23 +239,26 @@ bool OptixInteropSession::ensure_linear_aovs(uint32_t width, uint32_t height, st
     }
     free_linear_aovs();
 
-    const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(float4);
+    const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t f4_bytes = npix * sizeof(float4);
+    const size_t mot_bytes = npix * sizeof(ushort4);
+    const size_t pnd_bytes = npix * sizeof(uint2);
     void* p_col = nullptr;
     void* p_alb = nullptr;
     void* p_nrm = nullptr;
     void* p_mot = nullptr;
     void* p_pnrm = nullptr;
-    if (cudaMalloc(&p_col, bytes) != cudaSuccess
-        || cudaMalloc(&p_alb, bytes) != cudaSuccess
-        || cudaMalloc(&p_nrm, bytes) != cudaSuccess
-        || cudaMalloc(&p_mot, bytes) != cudaSuccess
-        || cudaMalloc(&p_pnrm, bytes) != cudaSuccess) {
+    if (cudaMalloc(&p_col, f4_bytes) != cudaSuccess
+        || cudaMalloc(&p_alb, f4_bytes) != cudaSuccess
+        || cudaMalloc(&p_nrm, f4_bytes) != cudaSuccess
+        || cudaMalloc(&p_mot, mot_bytes) != cudaSuccess
+        || cudaMalloc(&p_pnrm, pnd_bytes) != cudaSuccess) {
         if (p_col) cudaFree(p_col);
         if (p_alb) cudaFree(p_alb);
         if (p_nrm) cudaFree(p_nrm);
         if (p_mot) cudaFree(p_mot);
         if (p_pnrm) cudaFree(p_pnrm);
-        out_error = "cudaMalloc failed allocating RGBA32F linear AOV buffers";
+        out_error = "cudaMalloc failed allocating linear AOV buffers";
         return false;
     }
     d_color_ = reinterpret_cast<CUdeviceptr>(p_col);
@@ -262,8 +266,8 @@ bool OptixInteropSession::ensure_linear_aovs(uint32_t width, uint32_t height, st
     d_normal_depth_ = reinterpret_cast<CUdeviceptr>(p_nrm);
     d_motion_ = reinterpret_cast<CUdeviceptr>(p_mot);
     d_prev_normal_depth_ = reinterpret_cast<CUdeviceptr>(p_pnrm);
-    cudaMemsetAsync(p_mot, 0, bytes, ctx_.stream());
-    cudaMemsetAsync(p_pnrm, 0, bytes, ctx_.stream());
+    cudaMemsetAsync(p_mot, 0, mot_bytes, ctx_.stream());
+    cudaMemsetAsync(p_pnrm, 0, pnd_bytes, ctx_.stream());
     aov_w_ = width;
     aov_h_ = height;
     return true;
@@ -274,18 +278,7 @@ bool OptixInteropSession::snapshot_prev_normal_depth(std::string& out_error) {
         out_error = "Linear AOV buffers not initialized";
         return false;
     }
-    const size_t bytes = static_cast<size_t>(aov_w_) * static_cast<size_t>(aov_h_) * sizeof(float4);
-    cudaError_t cerr = cudaMemcpyAsync(
-        reinterpret_cast<void*>(d_prev_normal_depth_),
-        reinterpret_cast<const void*>(d_normal_depth_),
-        bytes,
-        cudaMemcpyDeviceToDevice,
-        ctx_.stream()
-    );
-    if (cerr != cudaSuccess) {
-        out_error = std::string("cudaMemcpyAsync(snapshot prev_normal_depth) failed: ") + cudaGetErrorString(cerr);
-        return false;
-    }
+    cudaMemsetAsync(reinterpret_cast<void*>(d_prev_normal_depth_), 0, static_cast<size_t>(aov_w_) * static_cast<size_t>(aov_h_) * sizeof(uint2), ctx_.stream());
     return true;
 }
 
@@ -374,7 +367,18 @@ bool OptixInteropSession::copy_linear_to_gl_image(
     cudaArray_t dst_arr = nullptr;
     cerr = cudaGraphicsSubResourceGetMappedArray(&dst_arr, res, 0, 0);
     if (cerr == cudaSuccess && dst_arr != nullptr) {
-        const size_t row_bytes = static_cast<size_t>(width) * sizeof(float4);
+        cudaChannelFormatDesc arr_desc = {};
+        cudaExtent arr_ext = {};
+        unsigned int arr_flags = 0;
+        size_t px_bytes = sizeof(float4);
+        if (cudaArrayGetInfo(&arr_desc, &arr_ext, &arr_flags, dst_arr) == cudaSuccess) {
+            const size_t bits = static_cast<size_t>(arr_desc.x) + static_cast<size_t>(arr_desc.y)
+                              + static_cast<size_t>(arr_desc.z) + static_cast<size_t>(arr_desc.w);
+            if (bits > 0u && (bits % 8u) == 0u) {
+                px_bytes = bits / 8u;
+            }
+        }
+        const size_t row_bytes = static_cast<size_t>(width) * px_bytes;
         cerr = cudaMemcpy2DToArrayAsync(
             dst_arr,
             0,

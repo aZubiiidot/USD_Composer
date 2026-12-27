@@ -1536,6 +1536,7 @@ class GprimBatchExtractor:
             else max(1e-4, min(100.0, float(stage_meters_per_unit)))
         )
         self._cpp_proto_fp_cache: Dict[int, Tuple[Any, ...]] = {}
+        self._has_auto_subdiv_candidates: bool = False
 
     def _resolve_material_and_textures(self, prim: Usd.Prim, tc: Usd.TimeCode, stage: Optional[Usd.Stage]):
         return self._material_resolver._resolve_material_and_textures(prim, tc, stage)
@@ -3028,6 +3029,8 @@ class GprimBatchExtractor:
             )
             world_scale = max(world_scale, 1e-5)
             eff_subdiv = 0
+            if not is_proxy and ((subdiv_scheme and subdiv_scheme.lower() in ("catmullclark", "loop", "bilinear") and counts_len <= 100000) or has_disp_mesh):
+                self._has_auto_subdiv_candidates = True
             if not is_proxy and subdiv_scheme and subdiv_scheme.lower() in ("catmullclark", "loop", "bilinear"):
                 req_lvl = int(self.subdiv_level)
                 if req_lvl < 0:
@@ -3699,6 +3702,16 @@ class PointInstancerExtractor:
         self._gprim_extractor = gprim_extractor
         self._stage_id = stage_id
 
+    @staticmethod
+    def _has_own_invisible(prim: Usd.Prim, tc: Usd.TimeCode) -> bool:
+        """Checks authored visibility on `prim` itself (ignoring invisible ancestor prototype scopes)."""
+        if not prim or not prim.IsValid() or not prim.IsA(UsdGeom.Imageable):
+            return False
+        va = UsdGeom.Imageable(prim).GetVisibilityAttr()
+        if not va or not va.HasAuthoredValueOpinion():
+            return False
+        return va.Get(tc) == UsdGeom.Tokens.invisible
+
     def _extract_prototype_templates(
         self,
         proto_prim: Usd.Prim,
@@ -3719,11 +3732,9 @@ class PointInstancerExtractor:
         for sub_prim in proto_range:
             if not sub_prim.IsActive():
                 continue
-            if sub_prim.IsA(UsdGeom.Imageable):
-                sub_img = UsdGeom.Imageable(sub_prim)
-                if sub_img.ComputeVisibility(tc) == UsdGeom.Tokens.invisible:
-                    proto_range.PruneChildren()
-                    continue
+            if self._has_own_invisible(sub_prim, tc):
+                proto_range.PruneChildren()
+                continue
             if not sub_prim.IsA(UsdGeom.Gprim):
                 continue
             sub_purpose = compute_prim_purpose(sub_prim)
@@ -3793,8 +3804,7 @@ class PointInstancerExtractor:
                         proto_prim = stage.GetPrimAtPath(Sdf.Path(proto_target_str))
                         if not proto_prim or not proto_prim.IsValid() or not proto_prim.IsActive():
                             continue
-                        proto_img = UsdGeom.Imageable(proto_prim)
-                        if proto_img and proto_img.ComputeVisibility(tc) == UsdGeom.Tokens.invisible:
+                        if self._has_own_invisible(proto_prim, tc):
                             continue
                         templates = self._extract_prototype_templates(proto_prim, tc, xform_cache, bbox_cache, stage)
                         if templates:
@@ -3846,8 +3856,7 @@ class PointInstancerExtractor:
             proto_prim = stage.GetPrimAtPath(proto_targets[p_idx]) if stage else None
             if not proto_prim or not proto_prim.IsValid() or not proto_prim.IsActive():
                 continue
-            proto_img = UsdGeom.Imageable(proto_prim)
-            if proto_img and proto_img.ComputeVisibility(tc) == UsdGeom.Tokens.invisible:
+            if self._has_own_invisible(proto_prim, tc):
                 continue
             proto_templates[p_idx] = self._extract_prototype_templates(
                 proto_prim, tc, xform_cache, bbox_cache, stage

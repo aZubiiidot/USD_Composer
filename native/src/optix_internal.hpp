@@ -395,6 +395,8 @@ public:
     uint32_t instance_count() const { return num_instances_; }
     uint64_t ias_handle() const { return static_cast<uint64_t>(ias_handle_); }
     uint32_t ser_flags() const { return session_ ? session_->ctx_state().ser_flags() : 0u; }
+    void free_restir_buffers();
+    void release_oidn_buffers();
 
     bool prepare_oidn_aovs(
         uint32_t width,
@@ -519,6 +521,7 @@ private:
     CUfunction fn_copy_vbo_ = nullptr;
     CUfunction fn_oidn_prep_ = nullptr;
     CUfunction fn_oidn_unpack_ = nullptr;
+    CUfunction fn_pack_prev_nd_ = nullptr;
 
     // Minifazis 5.3 CUDA SVGF kernels
     CUmodule svgf_mod_ = nullptr;

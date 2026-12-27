@@ -260,6 +260,7 @@ class TestAuditPhase2aUi(unittest.TestCase):
             state = win.collect_ui_state()
             self.assertIsInstance(state, dict)
         finally:
+            win._skip_close_save_prompt = True
             win.close()
             self._app.processEvents()
 

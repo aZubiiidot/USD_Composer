@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <vector_types.h>
+#include "pt_types.h"
 
 __device__ __forceinline__ float svgf_luma(const float3& c) {
     float l = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
@@ -31,13 +32,13 @@ __device__ __forceinline__ float3 svgf_decode_norm(const float4& g) {
 
 __device__ __forceinline__ float3 svgf_fetch_demod(
     uint32_t idx,
-    const float4* __restrict__ demod_opt,
+    const ushort4* __restrict__ demod_opt,
     const float4* __restrict__ color_in,
     const float4* __restrict__ albedo_in,
     int has_demod
 ) {
     if (has_demod != 0 && demod_opt != nullptr) {
-        return svgf_safe3(svgf_f3(demod_opt[idx]));
+        return svgf_safe3(svgf_f3(uc_optix::unpack_h4(demod_opt[idx])));
     }
     float4 c = color_in[idx];
     float4 a = albedo_in[idx];
@@ -52,16 +53,16 @@ __device__ __forceinline__ float3 svgf_fetch_demod(
 
 // Pass 1: Temporal Reprojection + Neighborhood Variance Clamping + Moment Tracking
 extern "C" __global__ void svgf_temporal_accumulate_kernel(
-    const float4* __restrict__ demod_opt,
+    const ushort4* __restrict__ demod_opt,
     const float4* __restrict__ color_in,
     const float4* __restrict__ albedo_in,
     const float4* __restrict__ gbuf_in,
-    const float4* __restrict__ motion_in,
-    const float4* __restrict__ hist_illum_in,
+    const ushort4* __restrict__ motion_in,
+    const ushort4* __restrict__ hist_illum_in,
     const float2* __restrict__ hist_moments_in,
-    float4* __restrict__ hist_illum_out,
+    ushort4* __restrict__ hist_illum_out,
     float2* __restrict__ hist_moments_out,
-    float4* __restrict__ ping_out,
+    ushort4* __restrict__ ping_out,
     uint32_t width,
     uint32_t height,
     int has_demod,
@@ -76,7 +77,7 @@ extern "C" __global__ void svgf_temporal_accumulate_kernel(
     float3 cur_demod = svgf_fetch_demod(idx, demod_opt, color_in, albedo_in, has_demod);
     float4 cur_g = gbuf_in[idx];
     float4 cur_a = albedo_in[idx];
-    float4 mv = (motion_in != nullptr) ? motion_in[idx] : make_float4(0.0f, 0.0f, -1.0f, 0.0f);
+    float4 mv = (motion_in != nullptr) ? uc_optix::unpack_h4(motion_in[idx]) : make_float4(0.0f, 0.0f, -1.0f, 0.0f);
 
     float lum = svgf_luma(cur_demod);
     float2 cur_mom = make_float2(lum, lum * lum);
@@ -153,7 +154,7 @@ extern "C" __global__ void svgf_temporal_accumulate_kernel(
                 if (bw <= 1e-4f) continue;
 
                 uint32_t s_idx = static_cast<uint32_t>(sy) * width + static_cast<uint32_t>(sx);
-                float4 hc = hist_illum_in[s_idx];
+                float4 hc = uc_optix::unpack_h4(hist_illum_in[s_idx]);
                 if (hc.w <= 0.0f || !isfinite(hc.x) || !isfinite(hc.y) || !isfinite(hc.z)) continue;
                 float2 hm = hist_moments_in[s_idx];
 
@@ -206,18 +207,18 @@ extern "C" __global__ void svgf_temporal_accumulate_kernel(
 
     out_illum = svgf_safe3(out_illum);
     out_var = isfinite(out_var) ? fmaxf(out_var, 0.0f) : 0.0f;
-    hist_illum_out[idx] = make_float4(out_illum.x, out_illum.y, out_illum.z, hist_len);
+    hist_illum_out[idx] = uc_optix::pack_h4(out_illum.x, out_illum.y, out_illum.z, hist_len);
     hist_moments_out[idx] = out_mom;
-    ping_out[idx] = make_float4(out_illum.x, out_illum.y, out_illum.z, out_var);
+    ping_out[idx] = uc_optix::pack_h4(out_illum.x, out_illum.y, out_illum.z, out_var);
 }
 
 // Pass 2: 5-Pass Variance-Guided À-Trous Edge-Stopping Filter
 extern "C" __global__ void svgf_atrous_step_kernel(
-    const float4* __restrict__ src_illum_var,
+    const ushort4* __restrict__ src_illum_var,
     const float4* __restrict__ gbuf_in,
     const float4* __restrict__ albedo_in,
-    const float4* __restrict__ spec_albedo_in,
-    float4* __restrict__ dst_illum_var,
+    const ushort4* __restrict__ spec_albedo_in,
+    ushort4* __restrict__ dst_illum_var,
     uint32_t width,
     uint32_t height,
     int step_size
@@ -227,23 +228,24 @@ extern "C" __global__ void svgf_atrous_step_kernel(
     if (x >= width || y >= height) return;
 
     uint32_t idx = y * width + x;
-    float4 c_iv = src_illum_var[idx];
+    ushort4 c_iv_pk = src_illum_var[idx];
+    float4 c_iv = uc_optix::unpack_h4(c_iv_pk);
     float4 c_a = albedo_in[idx];
     if (c_a.w <= 0.02f) {
-        dst_illum_var[idx] = c_iv;
+        dst_illum_var[idx] = c_iv_pk;
         return;
     }
 
     float4 c_g = gbuf_in[idx];
     float c_z = c_g.w;
     if (c_z <= 0.0f) {
-        dst_illum_var[idx] = c_iv;
+        dst_illum_var[idx] = c_iv_pk;
         return;
     }
 
     float3 c_N = svgf_decode_norm(c_g);
     float c_lum = svgf_luma(svgf_f3(c_iv));
-    float c_rough = (spec_albedo_in != nullptr) ? fminf(fmaxf(spec_albedo_in[idx].w, 0.0f), 1.0f) : 1.0f;
+    float c_rough = (spec_albedo_in != nullptr) ? fminf(fmaxf(uc_optix::h2f_u16(spec_albedo_in[idx].w), 0.0f), 1.0f) : 1.0f;
 
     // Filter variance locally across 3x3 Gaussian tap
     static constexpr float kGauss[3] = {1.0f / 4.0f, 1.0f / 8.0f, 1.0f / 16.0f};
@@ -254,7 +256,7 @@ extern "C" __global__ void svgf_atrous_step_kernel(
         for (int dx = -1; dx <= 1; ++dx) {
             int nx = min(max(static_cast<int>(x) + dx, 0), static_cast<int>(width) - 1);
             float kw = kGauss[abs(dx) + abs(dy)];
-            float qv = src_illum_var[static_cast<uint32_t>(ny) * width + static_cast<uint32_t>(nx)].w;
+            float qv = uc_optix::h2f_u16(src_illum_var[static_cast<uint32_t>(ny) * width + static_cast<uint32_t>(nx)].w);
             f_var += kw * (isfinite(qv) ? fmaxf(qv, 0.0f) : 0.0f);
             f_var_w += kw;
         }
@@ -292,12 +294,12 @@ extern "C" __global__ void svgf_atrous_step_kernel(
             float sigma_z = fmaxf(c_z * 0.04f, 0.02f) * static_cast<float>(max(step_size, 1));
             float w_z = expf(-dz / sigma_z);
 
-            float4 q_iv = src_illum_var[q_idx];
+            float4 q_iv = uc_optix::unpack_h4(src_illum_var[q_idx]);
             float q_lum = svgf_luma(svgf_f3(q_iv));
             float w_l = expf(-fabsf(c_lum - q_lum) / phi_l);
             float w_r = 1.0f;
             if (spec_albedo_in != nullptr) {
-                float q_rough = fminf(fmaxf(spec_albedo_in[q_idx].w, 0.0f), 1.0f);
+                float q_rough = fminf(fmaxf(uc_optix::h2f_u16(spec_albedo_in[q_idx].w), 0.0f), 1.0f);
                 w_r = expf(-fabsf(c_rough - q_rough) / 0.15f);
             }
             float alb_diff = fabsf(c_a.x - q_a.x) + fabsf(c_a.y - q_a.y) + fabsf(c_a.z - q_a.z);
@@ -317,21 +319,21 @@ extern "C" __global__ void svgf_atrous_step_kernel(
     }
 
     if (sum_w <= 1e-5f) {
-        dst_illum_var[idx] = c_iv;
+        dst_illum_var[idx] = c_iv_pk;
         return;
     }
     float inv_w = 1.0f / sum_w;
     float3 out_c = svgf_safe3(make_float3(sum_c.x * inv_w, sum_c.y * inv_w, sum_c.z * inv_w));
     float out_v = isfinite(sum_v) ? fmaxf(sum_v * inv_w * inv_w, 0.0f) : 0.0f;
-    dst_illum_var[idx] = make_float4(out_c.x, out_c.y, out_c.z, out_v);
+    dst_illum_var[idx] = uc_optix::pack_h4(out_c.x, out_c.y, out_c.z, out_v);
 }
 
 // Pass 3: Remodulate Filtered Irradiance by Albedo + Preserve Background
 extern "C" __global__ void svgf_remodulate_kernel(
-    const float4* __restrict__ filtered_demod,
+    const ushort4* __restrict__ filtered_demod,
     const float4* __restrict__ albedo_in,
     const float4* __restrict__ raw_color_in,
-    float4* __restrict__ svgf_rgba_out,
+    ushort4* __restrict__ svgf_rgba_out,
     uint32_t num_pixels
 ) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -340,14 +342,14 @@ extern "C" __global__ void svgf_remodulate_kernel(
     float4 a = albedo_in[i];
     if (a.w <= 0.02f) {
         float3 bg = svgf_safe3(svgf_f3(raw_color_in[i]));
-        svgf_rgba_out[i] = make_float4(bg.x, bg.y, bg.z, 1.0f);
+        svgf_rgba_out[i] = uc_optix::pack_h4(bg.x, bg.y, bg.z, 1.0f);
         return;
     }
 
-    float3 dem = svgf_safe3(svgf_f3(filtered_demod[i]));
+    float3 dem = svgf_safe3(svgf_f3(uc_optix::unpack_h4(filtered_demod[i])));
     float ax = fmaxf(isfinite(a.x) ? a.x : 0.1f, 0.03f);
     float ay = fmaxf(isfinite(a.y) ? a.y : 0.1f, 0.03f);
     float az = fmaxf(isfinite(a.z) ? a.z : 0.1f, 0.03f);
     float3 out_rgb = svgf_safe3(make_float3(dem.x * ax, dem.y * ay, dem.z * az));
-    svgf_rgba_out[i] = make_float4(out_rgb.x, out_rgb.y, out_rgb.z, 1.0f);
+    svgf_rgba_out[i] = uc_optix::pack_h4(out_rgb.x, out_rgb.y, out_rgb.z, 1.0f);
 }

@@ -463,25 +463,27 @@ class NodeScene(QGraphicsScene):
             return False
 
         ust = self._get_undo_stack()
-        if ust:
-            ust.beginMacro("Drop on Wire")
-            ust.push(DisconnectCommand(self.graph, ci.connection))
-            ust.push(ConnectCommand(self.graph, src_id, src_out, node.id, in_sock))
-            ust.push(ConnectCommand(self.graph, node.id, out_sock, dst_id, dst_in))
-            ust.endMacro()
-        else:
-            self.graph.disconnect(ci.connection)
-            self.graph.connect(src_id, src_out, node.id, in_sock)
-            self.graph.connect(node.id, out_sock, dst_id, dst_in)
+        with self.graph.batch_updates():
+            if ust:
+                ust.beginMacro("Drop on Wire")
+                ust.push(DisconnectCommand(self.graph, ci.connection))
+                ust.push(ConnectCommand(self.graph, src_id, src_out, node.id, in_sock))
+                ust.push(ConnectCommand(self.graph, node.id, out_sock, dst_id, dst_in))
+                ust.endMacro()
+            else:
+                self.graph.disconnect(ci.connection)
+                self.graph.connect(src_id, src_out, node.id, in_sock)
+                self.graph.connect(node.id, out_sock, dst_id, dst_in)
 
         self.clear_drop_preview()
 
-        # Recook graph
+        # Recook graph only if graph dirty listener isn't already bound to _cook_graph
         views = self.views()
         if views:
             win = views[0].window()
-            if hasattr(win, "_cook_graph"):
-                win._cook_graph()
+            cook_fn = getattr(win, "_cook_graph", None)
+            if cook_fn is not None and cook_fn not in self.graph.on_graph_dirty:
+                cook_fn()
         return True
 
     # --- Shake to Disconnect ---
@@ -713,70 +715,79 @@ class NodeScene(QGraphicsScene):
                 dst_in = old_conn.target_input
 
                 if in_sock and out_sock:
-                    if ust:
-                        ust.beginMacro("Rewire Insert Node")
-                        ust.push(DisconnectCommand(self.graph, old_conn))
-                        ust.push(ConnectCommand(self.graph, src_id, src_out, nid, in_sock))
-                        ust.push(ConnectCommand(self.graph, nid, out_sock, dst_id, dst_in))
-                        ust.endMacro()
-                    else:
-                        self.graph.disconnect(old_conn)
-                        self.graph.connect(src_id, src_out, nid, in_sock)
-                        self.graph.connect(nid, out_sock, dst_id, dst_in)
+                    with self.graph.batch_updates():
+                        if ust:
+                            ust.beginMacro("Rewire Insert Node")
+                            ust.push(DisconnectCommand(self.graph, old_conn))
+                            ust.push(ConnectCommand(self.graph, src_id, src_out, nid, in_sock))
+                            ust.push(ConnectCommand(self.graph, nid, out_sock, dst_id, dst_in))
+                            ust.endMacro()
+                        else:
+                            self.graph.disconnect(old_conn)
+                            self.graph.connect(src_id, src_out, nid, in_sock)
+                            self.graph.connect(nid, out_sock, dst_id, dst_in)
 
                     views = self.views()
-                    if views and hasattr(views[0].window(), "_cook_graph"):
-                        views[0].window()._cook_graph()
+                    if views:
+                        cook_fn = getattr(views[0].window(), "_cook_graph", None)
+                        if cook_fn is not None and cook_fn not in self.graph.on_graph_dirty:
+                            cook_fn()
 
             elif mode == "target_socket" and cand_sock and ci.connection:
                 old_conn = ci.connection
-                if ust:
-                    ust.beginMacro("Rewire Target")
-                    ust.push(DisconnectCommand(self.graph, old_conn))
-                    ust.push(ConnectCommand(
-                        self.graph,
-                        old_conn.source_node_id,
-                        old_conn.source_output,
-                        cand_sock.node_item.node.id,
-                        cand_sock.socket_def.name,
-                    ))
-                    ust.endMacro()
-                else:
-                    self.graph.disconnect(old_conn)
-                    self.graph.connect(
-                        old_conn.source_node_id,
-                        old_conn.source_output,
-                        cand_sock.node_item.node.id,
-                        cand_sock.socket_def.name,
-                    )
+                with self.graph.batch_updates():
+                    if ust:
+                        ust.beginMacro("Rewire Target")
+                        ust.push(DisconnectCommand(self.graph, old_conn))
+                        ust.push(ConnectCommand(
+                            self.graph,
+                            old_conn.source_node_id,
+                            old_conn.source_output,
+                            cand_sock.node_item.node.id,
+                            cand_sock.socket_def.name,
+                        ))
+                        ust.endMacro()
+                    else:
+                        self.graph.disconnect(old_conn)
+                        self.graph.connect(
+                            old_conn.source_node_id,
+                            old_conn.source_output,
+                            cand_sock.node_item.node.id,
+                            cand_sock.socket_def.name,
+                        )
                 views = self.views()
-                if views and hasattr(views[0].window(), "_cook_graph"):
-                    views[0].window()._cook_graph()
+                if views:
+                    cook_fn = getattr(views[0].window(), "_cook_graph", None)
+                    if cook_fn is not None and cook_fn not in self.graph.on_graph_dirty:
+                        cook_fn()
 
             elif mode == "source_socket" and cand_sock and ci.connection:
                 old_conn = ci.connection
-                if ust:
-                    ust.beginMacro("Rewire Source")
-                    ust.push(DisconnectCommand(self.graph, old_conn))
-                    ust.push(ConnectCommand(
-                        self.graph,
-                        cand_sock.node_item.node.id,
-                        cand_sock.socket_def.name,
-                        old_conn.target_node_id,
-                        old_conn.target_input,
-                    ))
-                    ust.endMacro()
-                else:
-                    self.graph.disconnect(old_conn)
-                    self.graph.connect(
-                        cand_sock.node_item.node.id,
-                        cand_sock.socket_def.name,
-                        old_conn.target_node_id,
-                        old_conn.target_input,
-                    )
+                with self.graph.batch_updates():
+                    if ust:
+                        ust.beginMacro("Rewire Source")
+                        ust.push(DisconnectCommand(self.graph, old_conn))
+                        ust.push(ConnectCommand(
+                            self.graph,
+                            cand_sock.node_item.node.id,
+                            cand_sock.socket_def.name,
+                            old_conn.target_node_id,
+                            old_conn.target_input,
+                        ))
+                        ust.endMacro()
+                    else:
+                        self.graph.disconnect(old_conn)
+                        self.graph.connect(
+                            cand_sock.node_item.node.id,
+                            cand_sock.socket_def.name,
+                            old_conn.target_node_id,
+                            old_conn.target_input,
+                        )
                 views = self.views()
-                if views and hasattr(views[0].window(), "_cook_graph"):
-                    views[0].window()._cook_graph()
+                if views:
+                    cook_fn = getattr(views[0].window(), "_cook_graph", None)
+                    if cook_fn is not None and cook_fn not in self.graph.on_graph_dirty:
+                        cook_fn()
             else:
                 # Released on empty canvas: restore original connection without disconnecting!
                 ci.setSelected(True)

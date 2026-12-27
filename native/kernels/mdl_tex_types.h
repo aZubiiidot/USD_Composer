@@ -83,7 +83,9 @@ struct __align__(16) UcMdlMaterialRecord {
     int32_t  thin_walled;       // 1 if thin-walled, 0 otherwise
     float    cutout_const;      // Constant cutout opacity when cutout_idx < 0
     int32_t  bsdf_aux_idx;      // Direct Callable SBT index for _auxiliary (-1 if invalid)
-    int32_t  pad_aux[3];
+    int32_t  cutout_uv0_only;   // 1 if geometry.cutout_opacity only needs UV0 (no N/T/B/P/inst_xforms)
+    int32_t  cutout_tex_idx;    // >0 1-based mdl_textures index for direct 2D texture cutout fast path
+    int32_t  cutout_tex_chan;   // 0..3 channel for cutout_tex_idx (0=float/r, 3=alpha)
     float4   emit_const_pad;    // xyz = constant surface.emission.intensity, w = 1 if const emission nonzero
     uint64_t ro_data_ptr;       // Device pointer to shared MDL ro_data_segment (or 0)
     uint64_t arg_block_ptr;     // Per-material device pointer to class-compiled ITarget_argument_block (or 0)

@@ -248,6 +248,253 @@ bool read_constant_bool(const mi::neuraylib::ICompiled_material* cm, const mi::n
     return false;
 }
 
+bool read_constant_int_or_enum(const mi::neuraylib::ICompiled_material* cm, const mi::neuraylib::IExpression* expr, int32_t& out_i) {
+    mi::base::Handle<const mi::neuraylib::IExpression> e = deref_temp(cm, expr);
+    if (!e || e->get_kind() != mi::neuraylib::IExpression::EK_CONSTANT) return false;
+    mi::base::Handle<const mi::neuraylib::IExpression_constant> ce(
+        e->get_interface<mi::neuraylib::IExpression_constant>());
+    mi::base::Handle<const mi::neuraylib::IValue> val(ce ? ce->get_value() : nullptr);
+    if (!val) return false;
+    if (val->get_kind() == mi::neuraylib::IValue::VK_INT) {
+        mi::base::Handle<const mi::neuraylib::IValue_int> vi(val->get_interface<mi::neuraylib::IValue_int>());
+        out_i = vi->get_value();
+        return true;
+    }
+    if (val->get_kind() == mi::neuraylib::IValue::VK_ENUM) {
+        mi::base::Handle<const mi::neuraylib::IValue_enum> ve(val->get_interface<mi::neuraylib::IValue_enum>());
+        out_i = ve->get_value();
+        return true;
+    }
+    return false;
+}
+
+bool is_cutout_uv0_only(
+    mi::neuraylib::ITransaction* tx,
+    const mi::neuraylib::ICompiled_material* cm,
+    const mi::neuraylib::IExpression* expr,
+    int depth = 0
+) {
+    if (!expr || depth > 24) return false;
+    mi::base::Handle<const mi::neuraylib::IExpression> e = deref_temp(cm, expr);
+    if (!e) return true;
+    const auto kind = e->get_kind();
+    if (kind == mi::neuraylib::IExpression::EK_CONSTANT || kind == mi::neuraylib::IExpression::EK_PARAMETER) {
+        return true;
+    }
+    if (kind != mi::neuraylib::IExpression::EK_DIRECT_CALL) {
+        return false;
+    }
+    mi::base::Handle<const mi::neuraylib::IExpression_direct_call> dc(
+        e->get_interface<mi::neuraylib::IExpression_direct_call>());
+    if (!dc) return false;
+    mi::base::Handle<const mi::neuraylib::IFunction_definition> fdef(
+        tx ? tx->access<mi::neuraylib::IFunction_definition>(dc->get_definition()) : nullptr);
+    if (!fdef) return false;
+    const auto sem = fdef->get_semantic();
+    mi::base::Handle<const mi::neuraylib::IExpression_list> args(dc->get_arguments());
+    if (sem >= mi::neuraylib::IFunction_definition::DS_INTRINSIC_STATE_FIRST
+        && sem <= mi::neuraylib::IFunction_definition::DS_INTRINSIC_STATE_LAST) {
+        if (sem == mi::neuraylib::IFunction_definition::DS_INTRINSIC_STATE_TEXTURE_COORDINATE) {
+            mi::base::Handle<const mi::neuraylib::IExpression> idx_e(args ? args->get_expression(mi::Size(0)) : nullptr);
+            int32_t tc_idx = -1;
+            if (!read_constant_int_or_enum(cm, idx_e.get(), tc_idx) || tc_idx != 0) {
+                return false;
+            }
+        } else if (sem != mi::neuraylib::IFunction_definition::DS_INTRINSIC_STATE_OBJECT_ID) {
+            return false;
+        }
+    }
+    if (args) {
+        for (mi::Size i = 0, n = args->get_size(); i < n; ++i) {
+            mi::base::Handle<const mi::neuraylib::IExpression> sub(args->get_expression(i));
+            if (!is_cutout_uv0_only(tx, cm, sub.get(), depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
+bool is_texcoord0_call(
+    mi::neuraylib::ITransaction* tx,
+    const mi::neuraylib::ICompiled_material* cm,
+    const mi::neuraylib::IExpression* expr
+) {
+    mi::base::Handle<const mi::neuraylib::IExpression> e = deref_temp(cm, expr);
+    if (!e || e->get_kind() != mi::neuraylib::IExpression::EK_DIRECT_CALL) return false;
+    mi::base::Handle<const mi::neuraylib::IExpression_direct_call> dc(
+        e->get_interface<mi::neuraylib::IExpression_direct_call>());
+    mi::base::Handle<const mi::neuraylib::IFunction_definition> fdef(
+        (dc && tx) ? tx->access<mi::neuraylib::IFunction_definition>(dc->get_definition()) : nullptr);
+    if (!fdef || fdef->get_semantic() != mi::neuraylib::IFunction_definition::DS_INTRINSIC_STATE_TEXTURE_COORDINATE) {
+        return false;
+    }
+    mi::base::Handle<const mi::neuraylib::IExpression_list> args(dc->get_arguments());
+    int32_t tc_idx = -1;
+    mi::base::Handle<const mi::neuraylib::IExpression> idx_e(args ? args->get_expression(mi::Size(0)) : nullptr);
+    return read_constant_int_or_enum(cm, idx_e.get(), tc_idx) && tc_idx == 0;
+}
+
+bool is_field_on_expr(
+    mi::neuraylib::ITransaction* tx,
+    const mi::neuraylib::ICompiled_material* cm,
+    const mi::neuraylib::IExpression* expr,
+    char expected_comp,
+    mi::base::Handle<const mi::neuraylib::IExpression>& out_base
+) {
+    mi::base::Handle<const mi::neuraylib::IExpression> e = deref_temp(cm, expr);
+    if (!e || e->get_kind() != mi::neuraylib::IExpression::EK_DIRECT_CALL) return false;
+    mi::base::Handle<const mi::neuraylib::IExpression_direct_call> dc(
+        e->get_interface<mi::neuraylib::IExpression_direct_call>());
+    mi::base::Handle<const mi::neuraylib::IFunction_definition> fdef(
+        (dc && tx) ? tx->access<mi::neuraylib::IFunction_definition>(dc->get_definition()) : nullptr);
+    if (!fdef || fdef->get_semantic() != mi::neuraylib::IFunction_definition::DS_INTRINSIC_DAG_FIELD_ACCESS) {
+        return false;
+    }
+    const char* mname = fdef->get_mdl_name();
+    if (!mname || !mname[0]) return false;
+    const size_t len = std::strlen(mname);
+    const char last_ch = mname[len - 1];
+    if (last_ch != expected_comp) return false;
+    if (len >= 2 && mname[len - 2] != '.') return false;
+    mi::base::Handle<const mi::neuraylib::IExpression_list> args(dc->get_arguments());
+    if (!args || args->get_size() < 1) return false;
+    out_base = mi::base::make_handle_dup(args->get_expression(mi::Size(0)));
+    return static_cast<bool>(out_base);
+}
+
+bool is_uv0_float2_expr(
+    mi::neuraylib::ITransaction* tx,
+    const mi::neuraylib::ICompiled_material* cm,
+    const mi::neuraylib::IExpression* expr
+) {
+    mi::base::Handle<const mi::neuraylib::IExpression> e = deref_temp(cm, expr);
+    if (!e || e->get_kind() != mi::neuraylib::IExpression::EK_DIRECT_CALL) return false;
+    mi::base::Handle<const mi::neuraylib::IExpression_direct_call> dc(
+        e->get_interface<mi::neuraylib::IExpression_direct_call>());
+    mi::base::Handle<const mi::neuraylib::IFunction_definition> fdef(
+        (dc && tx) ? tx->access<mi::neuraylib::IFunction_definition>(dc->get_definition()) : nullptr);
+    if (!fdef) return false;
+    const char* mname = fdef->get_mdl_name();
+    mi::base::Handle<const mi::neuraylib::IExpression_list> args(dc->get_arguments());
+    if (!mname || !args) return false;
+    if (std::strcmp(mname, "float2(float3)") == 0 && args->get_size() == 1) {
+        mi::base::Handle<const mi::neuraylib::IExpression> a0(args->get_expression(mi::Size(0)));
+        return is_texcoord0_call(tx, cm, a0.get());
+    }
+    if (std::strcmp(mname, "float2(float,float)") == 0 && args->get_size() == 2) {
+        mi::base::Handle<const mi::neuraylib::IExpression> bx, by;
+        mi::base::Handle<const mi::neuraylib::IExpression> a0(args->get_expression(mi::Size(0)));
+        mi::base::Handle<const mi::neuraylib::IExpression> a1(args->get_expression(mi::Size(1)));
+        if (is_field_on_expr(tx, cm, a0.get(), 'x', bx) && is_field_on_expr(tx, cm, a1.get(), 'y', by)) {
+            return is_texcoord0_call(tx, cm, bx.get()) && is_texcoord0_call(tx, cm, by.get());
+        }
+    }
+    return false;
+}
+
+bool is_const_unit_crop_vec2(const mi::neuraylib::ICompiled_material* cm, const mi::neuraylib::IExpression* expr) {
+    mi::base::Handle<const mi::neuraylib::IExpression> e = deref_temp(cm, expr);
+    if (!e || e->get_kind() != mi::neuraylib::IExpression::EK_CONSTANT) return false;
+    mi::base::Handle<const mi::neuraylib::IExpression_constant> ce(
+        e->get_interface<mi::neuraylib::IExpression_constant>());
+    mi::base::Handle<const mi::neuraylib::IValue> val(ce ? ce->get_value() : nullptr);
+    if (!val || val->get_kind() != mi::neuraylib::IValue::VK_VECTOR) return false;
+    mi::base::Handle<const mi::neuraylib::IValue_vector> vv(val->get_interface<mi::neuraylib::IValue_vector>());
+    if (!vv || vv->get_size() != 2) return false;
+    mi::base::Handle<const mi::neuraylib::IValue_float> f0(vv->get_value<mi::neuraylib::IValue_float>(0));
+    mi::base::Handle<const mi::neuraylib::IValue_float> f1(vv->get_value<mi::neuraylib::IValue_float>(1));
+    if (!f0 || !f1) return false;
+    return std::fabs(f0->get_value() - 0.0f) < 1e-5f && std::fabs(f1->get_value() - 1.0f) < 1e-5f;
+}
+
+bool try_extract_pure_2d_cutout_tex(
+    mi::neuraylib::ITransaction* tx,
+    const mi::neuraylib::ICompiled_material* cm,
+    const mi::neuraylib::IExpression* expr,
+    mi::base::Handle<const mi::neuraylib::IValue_resource>& out_tex_res,
+    int32_t& out_chan
+) {
+    if (!tx || !cm || !expr) return false;
+    mi::base::Handle<const mi::neuraylib::IExpression> cur = deref_temp(cm, expr);
+    int32_t chan = 0;
+
+    // Unwrap optional vector/color scalar component selector (e.g. .x / .w / .r / .a)
+    if (cur && cur->get_kind() == mi::neuraylib::IExpression::EK_DIRECT_CALL) {
+        mi::base::Handle<const mi::neuraylib::IExpression_direct_call> dc(
+            cur->get_interface<mi::neuraylib::IExpression_direct_call>());
+        mi::base::Handle<const mi::neuraylib::IFunction_definition> fdef(
+            dc ? tx->access<mi::neuraylib::IFunction_definition>(dc->get_definition()) : nullptr);
+        if (fdef && fdef->get_semantic() == mi::neuraylib::IFunction_definition::DS_INTRINSIC_DAG_FIELD_ACCESS) {
+            const char* mname = fdef->get_mdl_name();
+            mi::base::Handle<const mi::neuraylib::IExpression_list> args(dc->get_arguments());
+            if (mname && mname[0] && args && args->get_size() == 1) {
+                const char last_ch = mname[std::strlen(mname) - 1];
+                if (last_ch == 'x' || last_ch == 'r') chan = 0;
+                else if (last_ch == 'y' || last_ch == 'g') chan = 1;
+                else if (last_ch == 'z' || last_ch == 'b') chan = 2;
+                else if (last_ch == 'w' || last_ch == 'a') chan = 3;
+                else return false;
+                cur = deref_temp(cm, args->get_expression(mi::Size(0)));
+            }
+        }
+    }
+
+    if (!cur || cur->get_kind() != mi::neuraylib::IExpression::EK_DIRECT_CALL) return false;
+    mi::base::Handle<const mi::neuraylib::IExpression_direct_call> dc(
+        cur->get_interface<mi::neuraylib::IExpression_direct_call>());
+    mi::base::Handle<const mi::neuraylib::IFunction_definition> fdef(
+        dc ? tx->access<mi::neuraylib::IFunction_definition>(dc->get_definition()) : nullptr);
+    if (!fdef) return false;
+    const auto sem = fdef->get_semantic();
+    if (sem != mi::neuraylib::IFunction_definition::DS_INTRINSIC_TEX_LOOKUP_FLOAT
+        && sem != mi::neuraylib::IFunction_definition::DS_INTRINSIC_TEX_LOOKUP_FLOAT4
+        && sem != mi::neuraylib::IFunction_definition::DS_INTRINSIC_TEX_LOOKUP_COLOR) {
+        return false;
+    }
+    mi::base::Handle<const mi::neuraylib::IExpression_list> args(dc->get_arguments());
+    if (!args || args->get_size() < 2) return false;
+
+    // Resolve texture resource (constant or immutable texture parameter)
+    mi::base::Handle<const mi::neuraylib::IExpression> tex_e = deref_temp(cm, args->get_expression(mi::Size(0)));
+    mi::base::Handle<const mi::neuraylib::IValue> tex_val;
+    if (tex_e && tex_e->get_kind() == mi::neuraylib::IExpression::EK_CONSTANT) {
+        mi::base::Handle<const mi::neuraylib::IExpression_constant> ce(
+            tex_e->get_interface<mi::neuraylib::IExpression_constant>());
+        if (ce) tex_val = mi::base::make_handle_dup(ce->get_value());
+    } else if (tex_e && tex_e->get_kind() == mi::neuraylib::IExpression::EK_PARAMETER) {
+        mi::base::Handle<const mi::neuraylib::IExpression_parameter> pe(
+            tex_e->get_interface<mi::neuraylib::IExpression_parameter>());
+        if (pe) tex_val = mi::base::make_handle_dup(cm->get_argument(pe->get_index()));
+    }
+    if (!tex_val || tex_val->get_kind() != mi::neuraylib::IValue::VK_TEXTURE) return false;
+    mi::base::Handle<const mi::neuraylib::IValue_resource> vr(
+        tex_val->get_interface<mi::neuraylib::IValue_resource>());
+    if (!vr) return false;
+    const char* tdb = vr->get_value();
+    if (!tdb || !tdb[0]) return false;
+    mi::base::Handle<const mi::neuraylib::ITexture> t(tx->access<mi::neuraylib::ITexture>(tdb));
+    const char* iname = t ? t->get_image() : nullptr;
+    mi::base::Handle<const mi::neuraylib::IImage> im((iname && iname[0]) ? tx->access<mi::neuraylib::IImage>(iname) : nullptr);
+    if (!im || im->is_uvtile()) return false;
+
+    // Require direct UV0 coordinate, default repeat wrap modes, and [0, 1] crops
+    mi::base::Handle<const mi::neuraylib::IExpression> coord_e(args->get_expression(mi::Size(1)));
+    if (!is_uv0_float2_expr(tx, cm, coord_e.get())) return false;
+    if (args->get_size() >= 3) {
+        int32_t wu = -1;
+        if (!read_constant_int_or_enum(cm, args->get_expression(mi::Size(2)), wu) || wu != 0) return false;
+    }
+    if (args->get_size() >= 4) {
+        int32_t wv = -1;
+        if (!read_constant_int_or_enum(cm, args->get_expression(mi::Size(3)), wv) || wv != 0) return false;
+    }
+    if (args->get_size() >= 5 && !is_const_unit_crop_vec2(cm, args->get_expression(mi::Size(4)))) return false;
+    if (args->get_size() >= 6 && !is_const_unit_crop_vec2(cm, args->get_expression(mi::Size(5)))) return false;
+
+    out_tex_res = vr;
+    out_chan = chan;
+    return true;
+}
+
 class UcTargetResourceCallback : public mi::base::Interface_implement<mi::neuraylib::ITarget_resource_callback> {
 public:
     UcTargetResourceCallback(
@@ -365,7 +612,7 @@ void collect_direct_texture_files(
         }
         return;
     }
-    if (e->get_kind() == mi::neuraylib::IExpression::EK_DIRECT_CALL) {
+            if (e->get_kind() == mi::neuraylib::IExpression::EK_DIRECT_CALL) {
         mi::base::Handle<const mi::neuraylib::IExpression_direct_call> dc(
             e->get_interface<mi::neuraylib::IExpression_direct_call>());
         mi::base::Handle<const mi::neuraylib::IExpression_list> args(dc ? dc->get_arguments() : nullptr);
@@ -374,6 +621,59 @@ void collect_direct_texture_files(
             mi::base::Handle<const mi::neuraylib::IExpression> sub(args->get_expression(i));
             collect_direct_texture_files(tx, cm, sub.get(), out_files);
         }
+    }
+}
+
+void append_mdl_texture_value_file(
+    mi::neuraylib::ITransaction* tx,
+    const mi::neuraylib::IValue* val,
+    std::vector<std::string>& out_files
+) {
+    if (!tx || !val || val->get_kind() != mi::neuraylib::IValue::VK_TEXTURE) return;
+    mi::base::Handle<const mi::neuraylib::IValue_resource> vr(
+        val->get_interface<mi::neuraylib::IValue_resource>());
+    const char* tname = vr ? vr->get_value() : nullptr;
+    if (!tname || !tname[0]) return;
+    mi::base::Handle<const mi::neuraylib::ITexture> t(tx->access<mi::neuraylib::ITexture>(tname));
+    const char* iname = t ? t->get_image() : nullptr;
+    if (!iname || !iname[0]) return;
+    mi::base::Handle<const mi::neuraylib::IImage> im(tx->access<mi::neuraylib::IImage>(iname));
+    if (!im) return;
+    if (im->is_uvtile()) {
+        for (mi::Size fi = 0, fn_cnt = im->get_frame_length(0); fi < fn_cnt; ++fi) {
+            const char* fn = im->get_filename(0, fi);
+            if (fn && fn[0]) {
+                std::string nfs = norm_path_str(fn);
+                if (std::find(out_files.begin(), out_files.end(), nfs) == out_files.end()) {
+                    out_files.push_back(std::move(nfs));
+                }
+            }
+        }
+        return;
+    }
+    const char* fn = im->get_filename(0, 0);
+    if (fn && fn[0]) {
+        std::string nfs = norm_path_str(fn);
+        if (std::find(out_files.begin(), out_files.end(), nfs) == out_files.end()) {
+            out_files.push_back(std::move(nfs));
+        }
+    }
+}
+
+void collect_compiled_material_resource_files(
+    mi::neuraylib::ITransaction* tx,
+    const mi::neuraylib::ICompiled_material* cm_ptr,
+    std::vector<std::string>& out_files
+) {
+    if (!tx || !cm_ptr) return;
+    for (mi::Size ri = 0, rn = cm_ptr->get_resources_count(); ri < rn; ++ri) {
+        mi::base::Handle<const mi::neuraylib::IValue_resource> vr(cm_ptr->get_resource(ri));
+        append_mdl_texture_value_file(tx, vr.get(), out_files);
+    }
+    // CLASS_COMPILATION keeps overridden texture arguments in parameter slots rather than resources_count
+    for (mi::Size pi = 0, pn = cm_ptr->get_parameter_count(); pi < pn; ++pi) {
+        mi::base::Handle<const mi::neuraylib::IValue> arg_val(cm_ptr->get_argument(pi));
+        append_mdl_texture_value_file(tx, arg_val.get(), out_files);
     }
 }
 
@@ -1340,24 +1640,8 @@ bool MdlSdkContext::distill_material(
     hs << std::hex << ch.m_id1 << "_" << ch.m_id2 << "_" << ch.m_id3 << "_" << ch.m_id4;
     out.compiled_hash = hs.str();
 
-    // Record referenced external image resources on the un-distilled compiled material
-    for (mi::Size ri = 0, rn = cm_ptr->get_resources_count(); ri < rn; ++ri) {
-        mi::base::Handle<const mi::neuraylib::IValue_resource> vr(cm_ptr->get_resource(ri));
-        if (!vr || vr->get_kind() != mi::neuraylib::IValue::VK_TEXTURE) continue;
-        const char* tname = vr->get_value();
-        if (!tname || !tname[0]) continue;
-        mi::base::Handle<const mi::neuraylib::ITexture> t(tx->access<mi::neuraylib::ITexture>(tname));
-        const char* iname = t ? t->get_image() : nullptr;
-        if (!iname || !iname[0]) continue;
-        mi::base::Handle<const mi::neuraylib::IImage> im(tx->access<mi::neuraylib::IImage>(iname));
-        const char* fn = im ? im->get_filename(0, 0) : nullptr;
-        if (fn && fn[0]) {
-            std::string nfs = norm_path_str(fn);
-            if (std::find(out.resource_files.begin(), out.resource_files.end(), nfs) == out.resource_files.end()) {
-                out.resource_files.push_back(nfs);
-            }
-        }
-    }
+    // Record referenced external image resources (body + class-compiled argument overrides)
+    collect_compiled_material_resource_files(tx, cm_ptr, out.resource_files);
 
     // Load required modules for the requested distilling target ("transmissive_pbr" fallback "ue4")
     const std::string desired_target = target_model.empty() ? std::string("transmissive_pbr") : target_model;
@@ -1735,23 +2019,7 @@ bool MdlSdkContext::compile_mdl_source(
             if (pname && pname[0]) out.param_names.emplace_back(pname);
         }
 
-        for (mi::Size ri = 0, rn = cm_ptr->get_resources_count(); ri < rn; ++ri) {
-            mi::base::Handle<const mi::neuraylib::IValue_resource> vr(cm_ptr->get_resource(ri));
-            if (!vr || vr->get_kind() != mi::neuraylib::IValue::VK_TEXTURE) continue;
-            const char* tname = vr->get_value();
-            if (!tname || !tname[0]) continue;
-            mi::base::Handle<const mi::neuraylib::ITexture> t(tx->access<mi::neuraylib::ITexture>(tname));
-            const char* iname = t ? t->get_image() : nullptr;
-            if (!iname || !iname[0]) continue;
-            mi::base::Handle<const mi::neuraylib::IImage> im(tx->access<mi::neuraylib::IImage>(iname));
-            const char* fn = im ? im->get_filename(0, 0) : nullptr;
-            if (fn && fn[0]) {
-                std::string nfs = norm_path_str(fn);
-                if (std::find(out.resource_files.begin(), out.resource_files.end(), nfs) == out.resource_files.end()) {
-                    out.resource_files.push_back(nfs);
-                }
-            }
-        }
+        collect_compiled_material_resource_files(tx, cm_ptr, out.resource_files);
     }  // Release all Neuray DB handles before committing tx
 
     if (tx->commit() == 0) {
@@ -2038,6 +2306,9 @@ bool MdlSdkContext::generate_ptx_for_materials(
         bool thin_walled = false;
         bool cutout_const_ok = false;
         float cutout_const = 1.0f;
+        bool cutout_uv0_only = false;
+        mi::base::Handle<const mi::neuraylib::IValue_resource> cutout_tex_res;
+        int32_t cutout_tex_chan = 0;
         bool emit_int_const_ok = false;
         float emit_int_const[3] = {0.0f, 0.0f, 0.0f};
     };
@@ -2071,6 +2342,15 @@ bool MdlSdkContext::generate_ptx_for_materials(
 
         mi::base::Handle<const mi::neuraylib::IExpression> cut_e(cm->lookup_sub_expression("geometry.cutout_opacity"));
         ps.cutout_const_ok = read_constant_float(cm.get(), cut_e.get(), ps.cutout_const);
+        if (!ps.cutout_const_ok && cut_e) {
+            ps.cutout_uv0_only = is_cutout_uv0_only(tx, cm.get(), cut_e.get());
+            if (ps.cutout_uv0_only) {
+                if (!try_extract_pure_2d_cutout_tex(tx, cm.get(), cut_e.get(), ps.cutout_tex_res, ps.cutout_tex_chan)) {
+                    ps.cutout_tex_res.reset();
+                    ps.cutout_tex_chan = 0;
+                }
+            }
+        }
 
         mi::base::Handle<const mi::neuraylib::IExpression> em_e(cm->lookup_sub_expression("surface.emission.intensity"));
         ps.emit_int_const_ok = read_constant_color(cm.get(), em_e.get(), ps.emit_int_const);
@@ -2441,6 +2721,15 @@ bool MdlSdkContext::generate_ptx_for_materials(
             && d_cut.distribution_kind == mi::neuraylib::ITarget_code::DK_NONE) {
             ms.has_cutout_expr = true;
             ms.cutout_func_index = static_cast<uint32_t>(d_cut.function_index);
+            ms.cutout_uv0_only = ps.cutout_uv0_only;
+            if (ps.cutout_tex_res) {
+                const mi::Uint32 tidx = tc->get_known_resource_index(tx, ps.cutout_tex_res.get());
+                if (tidx > 0u && tidx < tc->get_texture_count()
+                    && tc->get_texture_shape(tidx) == mi::neuraylib::ITarget_code::Texture_shape_2d) {
+                    ms.cutout_tex_idx = static_cast<int32_t>(tidx);
+                    ms.cutout_tex_chan = ps.cutout_tex_chan;
+                }
+            }
         }
 
         // Extract class-compiled ITarget_argument_block + layout for live parameter updates

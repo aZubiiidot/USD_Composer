@@ -1175,7 +1175,9 @@ __forceinline__ __device__ float3 trace_path(
     const float3& ro_in, const float3& rd_in, uint32_t& rng,
     float3& first_N, float& first_t, float3& first_alb, float& first_hit_mask,
     uint32_t& first_tri, float2& first_bary, uint32_t& first_inst_id, uint32_t& first_proto_id,
-    bool start_secondary = false, int max_b_override = -1, float init_brdf_pdf = 1.0f
+    bool start_secondary = false, int max_b_override = -1, float init_brdf_pdf = 1.0f,
+    bool start_from_hit = false, float pre_hit_t = -1.0f, uint32_t pre_hit_tri = 0u,
+    float2 pre_bary = make_float2(0.0f, 0.0f), uint32_t pre_inst_id = 0u, uint32_t pre_proto_id = 0u
 ) {
     float3 radiance = make_float3(0.0f, 0.0f, 0.0f);
     float3 throughput = make_float3(1.0f, 1.0f, 1.0f);
@@ -1204,7 +1206,18 @@ __forceinline__ __device__ float3 trace_path(
         uint32_t hit_tri = 0, inst_id = 0, proto_id = 0;
         float2 bary = make_float2(0.0f, 0.0f);
 
-        if (!trace_closest(ro, rd, hit_t, hit_tri, bary, inst_id, proto_id)) {
+        bool got_hit = false;
+        if (iter == 0 && start_from_hit && pre_hit_t > 0.0f) {
+            hit_t = pre_hit_t;
+            hit_tri = pre_hit_tri;
+            bary = pre_bary;
+            inst_id = pre_inst_id;
+            proto_id = pre_proto_id;
+            got_hit = true;
+        } else {
+            got_hit = trace_closest(ro, rd, hit_t, hit_tri, bary, inst_id, proto_id);
+        }
+        if (!got_hit) {
             float3 sky = make_float3(0.0f, 0.0f, 0.0f);
             bool is_primary = (!start_secondary && diff_bounces == 0 && trans_bounces == 0);
             if (is_primary) {
@@ -1912,7 +1925,7 @@ __forceinline__ __device__ void write_pixel_motion(
 ) {
     if (params.motion_out == nullptr) return;
     if (params.prev_eye_pos.w < 0.5f) {
-        params.motion_out[out_i] = make_float4(0.0f, 0.0f, mv_t, (mv_hit > 0.5f) ? 1.0f : 0.0f);
+        params.motion_out[out_i] = uc_optix::pack_h4(0.0f, 0.0f, mv_t, (mv_hit > 0.5f) ? 1.0f : 0.0f);
         return;
     }
     float res_w = static_cast<float>(dim_x);
@@ -1948,23 +1961,24 @@ __forceinline__ __device__ void write_pixel_motion(
         if (pu >= 0.0f && pu < 1.0f && pv >= 0.0f && pv < 1.0f && params.prev_normal_depth_out != nullptr) {
             int px = min(max(static_cast<int>(floorf(pu * res_w)), 0), static_cast<int>(dim_x) - 1);
             int py = min(max(static_cast<int>(floorf(pv * res_h)), 0), static_cast<int>(dim_y) - 1);
-            float4 pg = params.prev_normal_depth_out[static_cast<uint32_t>(py) * dim_x + static_cast<uint32_t>(px)];
+            uint2 pg_pk = params.prev_normal_depth_out[static_cast<uint32_t>(py) * dim_x + static_cast<uint32_t>(px)];
+            float pg_w = __uint_as_float(pg_pk.y);
             if (mv_hit > 0.5f) {
-                if (pg.w > 0.0f) {
-                    float3 prev_N = normalize3(f3(pg) * 2.0f - make_float3(1.0f, 1.0f, 1.0f));
+                if (pg_w > 0.0f) {
+                    float3 prev_N = uc_optix::unpack_oct_snorm16(pg_pk.x);
                     float3 dv = p_prev_w - f3(params.prev_eye_pos);
                     float exp_t = (params.is_ortho != 0) ? fmaxf(dot3(dv, mv_rd) + mv_re_z, 0.02f) : sqrtf(dot3(dv, dv));
-                    float rel_d = fabsf(pg.w - exp_t) / fmaxf(exp_t, 0.25f);
+                    float rel_d = fabsf(pg_w - exp_t) / fmaxf(exp_t, 0.25f);
                     if (dot3(mv_N, prev_N) > 0.80f && rel_d < 0.12f) {
                         reproj_ok = 1.0f;
                     }
                 }
-            } else if (pg.w < 0.0f) {
+            } else if (pg_w < 0.0f) {
                 reproj_ok = 1.0f;
             }
         }
     }
-    params.motion_out[out_i] = make_float4(mv_u, mv_v, mv_t, reproj_ok);
+    params.motion_out[out_i] = uc_optix::pack_h4(mv_u, mv_v, mv_t, reproj_ok);
 }
 
 __forceinline__ __device__ void write_pixel_progressive(
@@ -2388,6 +2402,102 @@ __forceinline__ __device__ float eval_cutout_opacity(
     uint32_t inst_id,
     bool force_diff_alpha_check
 ) {
+#ifdef UC_HAS_MDL
+    if (pg.mdl_mat_slot >= 0
+        && pg.mdl_mat_slot < static_cast<int32_t>(params.num_mdl_materials)
+        && params.mdl_materials != nullptr) {
+        const uc_optix::UcMdlMaterialRecord& mdl_rec = params.mdl_materials[pg.mdl_mat_slot];
+        if (mdl_rec.cutout_idx < 0) {
+            return clampf(mdl_rec.cutout_const, 0.0f, 1.0f);
+        }
+        if (params.mdl_tex_handler != nullptr) {
+            const float w = 1.0f - bc.x - bc.y;
+            const uint32_t i0 = tri * 3u;
+            const float2 uv_raw = make_float2(
+                w * pg.v4[i0].w + bc.x * pg.v4[i0 + 1u].w + bc.y * pg.v4[i0 + 2u].w,
+                w * pg.n4[i0].w + bc.x * pg.n4[i0 + 1u].w + bc.y * pg.n4[i0 + 2u].w
+            );
+
+            // Fast path: direct 2D texture lookup cutout on UV0 (skips Shading_state_material & optixDirectCall)
+            if (mdl_rec.cutout_tex_idx > 0
+                && static_cast<uint32_t>(mdl_rec.cutout_tex_idx) < params.mdl_tex_handler->num_mdl_textures
+                && params.mdl_tex_handler->mdl_textures != nullptr) {
+                const uc_optix::UcMdlTextureEntry& te = params.mdl_tex_handler->mdl_textures[mdl_rec.cutout_tex_idx];
+                if (te.cuda_tex_obj != 0ull && te.udim_lut_offset < 0) {
+                    const float4 c = tex2D<float4>(
+                        static_cast<cudaTextureObject_t>(te.cuda_tex_obj), uv_raw.x, uv_raw.y
+                    );
+                    const int ch = mdl_rec.cutout_tex_chan;
+                    const float v = (ch == 3) ? c.w : ((ch == 2) ? c.z : ((ch == 1) ? c.y : c.x));
+                    return clampf(v, 0.0f, 1.0f);
+                }
+            }
+
+            mi::neuraylib::tct_float3 tc_arr[2] = {
+                make_float3(uv_raw.x, uv_raw.y, 0.0f),
+                make_float3(uv_raw.x, uv_raw.y, 0.0f)
+            };
+            mi::neuraylib::tct_float4_a16 text_res[16] = {};
+            mi::neuraylib::Shading_state_material mdl_state = {};
+            mdl_state.text_coords = tc_arr;
+            mdl_state.text_results = text_res;
+            mdl_state.ro_data_segment = reinterpret_cast<const char*>(mdl_rec.ro_data_ptr);
+            mdl_state.object_id = static_cast<mi::neuraylib::tct_int>(inst_id);
+            mdl_state.meters_per_scene_unit = (params.meters_per_unit > 1e-5f) ? params.meters_per_unit : 1.0f;
+
+            // Only build expensive N/T/B, P_w, inst_xforms, and uv1 when cutout DAG reads non-UV0 state
+            mi::neuraylib::tct_float3 tu_arr[2] = {};
+            mi::neuraylib::tct_float3 tv_arr[2] = {};
+            if (mdl_rec.cutout_uv0_only == 0) {
+                float3 ro_w = optixGetWorldRayOrigin();
+                float3 rd_w = optixGetWorldRayDirection();
+                float hit_t = optixGetRayTmax();
+                float3 P_w = ro_w + rd_w * hit_t;
+                float4 n0 = pg.n4[i0], n1 = pg.n4[i0 + 1u], n2 = pg.n4[i0 + 2u];
+                float4 t0 = pg.t4[i0], t1 = pg.t4[i0 + 1u], t2 = pg.t4[i0 + 2u];
+                float3 N_w = transform_norm(inst_id, normalize3(f3(n0) * w + f3(n1) * bc.x + f3(n2) * bc.y));
+                if (dot3(N_w, -rd_w) < 0.0f) N_w = -N_w;
+                float3 T_w, B_w;
+                float3 T_interp = transform_tan(inst_id, f3(t0) * w + f3(t1) * bc.x + f3(t2) * bc.y);
+                if (dot3(T_interp, T_interp) > 1e-6f) {
+                    T_w = normalize3(T_interp - N_w * dot3(T_interp, N_w));
+                    float h_sign = ((w * t0.w + bc.x * t1.w + bc.y * t2.w) < 0.0f) ? -1.0f : 1.0f;
+                    B_w = cross3(N_w, T_w) * h_sign;
+                } else {
+                    build_onb(N_w, T_w, B_w);
+                }
+                if (pg.has_uv1 != 0 && pg.uv1 != nullptr) {
+                    float2 u1_0 = pg.uv1[i0], u1_1 = pg.uv1[i0 + 1u], u1_2 = pg.uv1[i0 + 2u];
+                    tc_arr[1] = make_float3(
+                        w * u1_0.x + bc.x * u1_1.x + bc.y * u1_2.x,
+                        w * u1_0.y + bc.x * u1_1.y + bc.y * u1_2.y,
+                        0.0f
+                    );
+                }
+                tu_arr[0] = T_w; tu_arr[1] = T_w;
+                tv_arr[0] = B_w; tv_arr[1] = B_w;
+                mdl_state.normal = N_w;
+                mdl_state.geom_normal = N_w;
+                mdl_state.position = P_w;
+                mdl_state.tangent_u = tu_arr;
+                mdl_state.tangent_v = tv_arr;
+                const uc_optix::InstXformData& xf_mdl = params.inst_xforms[inst_id];
+                mdl_state.world_to_object = reinterpret_cast<const mi::neuraylib::tct_float4_a16*>(xf_mdl.world_to_obj_rows);
+                mdl_state.object_to_world = reinterpret_cast<const mi::neuraylib::tct_float4_a16*>(xf_mdl.obj_to_world_rows);
+            }
+            mi::neuraylib::Resource_data res_data = {};
+            res_data.texture_handler = reinterpret_cast<const mi::neuraylib::Texture_handler_base*>(params.mdl_tex_handler);
+            float cut_op = mdl_rec.cutout_const;
+            optixDirectCall<void>(
+                static_cast<unsigned int>(mdl_rec.cutout_idx),
+                &cut_op, &mdl_state, &res_data, reinterpret_cast<const char*>(mdl_rec.arg_block_ptr)
+            );
+            return clampf(cut_op, 0.0f, 1.0f);
+        }
+        return clampf(mdl_rec.cutout_const, 0.0f, 1.0f);
+    }
+#endif
+
     const float4* m = pg.mats9;
     int diff_slot = __float2int_rn(m[1].y);
     int op_slot = __float2int_rn(m[8].w);
@@ -2401,76 +2511,6 @@ __forceinline__ __device__ float eval_cutout_opacity(
         w * pg.n4[i0].w + bc.x * pg.n4[i0 + 1u].w + bc.y * pg.n4[i0 + 2u].w
     );
     float op = clampf(m[2].w, 0.0f, 1.0f);
-
-#ifdef UC_HAS_MDL
-    if (pg.mdl_mat_slot >= 0
-        && pg.mdl_mat_slot < static_cast<int32_t>(params.num_mdl_materials)
-        && params.mdl_materials != nullptr) {
-        const uc_optix::UcMdlMaterialRecord& mdl_rec = params.mdl_materials[pg.mdl_mat_slot];
-        if (mdl_rec.cutout_idx >= 0 && params.mdl_tex_handler != nullptr) {
-            float3 ro_w = optixGetWorldRayOrigin();
-            float3 rd_w = optixGetWorldRayDirection();
-            float hit_t = optixGetRayTmax();
-            float3 P_w = ro_w + rd_w * hit_t;
-            float4 n0 = pg.n4[i0], n1 = pg.n4[i0 + 1u], n2 = pg.n4[i0 + 2u];
-            float4 t0 = pg.t4[i0], t1 = pg.t4[i0 + 1u], t2 = pg.t4[i0 + 2u];
-            float3 N_w = transform_norm(inst_id, normalize3(f3(n0) * w + f3(n1) * bc.x + f3(n2) * bc.y));
-            if (dot3(N_w, -rd_w) < 0.0f) N_w = -N_w;
-            float3 T_w, B_w;
-            float3 T_interp = transform_tan(inst_id, f3(t0) * w + f3(t1) * bc.x + f3(t2) * bc.y);
-            if (dot3(T_interp, T_interp) > 1e-6f) {
-                T_w = normalize3(T_interp - N_w * dot3(T_interp, N_w));
-                float h_sign = ((w * t0.w + bc.x * t1.w + bc.y * t2.w) < 0.0f) ? -1.0f : 1.0f;
-                B_w = cross3(N_w, T_w) * h_sign;
-            } else {
-                build_onb(N_w, T_w, B_w);
-            }
-            float2 uv1_raw = uv_raw;
-            if (pg.has_uv1 != 0 && pg.uv1 != nullptr) {
-                float2 u1_0 = pg.uv1[i0], u1_1 = pg.uv1[i0 + 1u], u1_2 = pg.uv1[i0 + 2u];
-                uv1_raw = make_float2(
-                    w * u1_0.x + bc.x * u1_1.x + bc.y * u1_2.x,
-                    w * u1_0.y + bc.x * u1_1.y + bc.y * u1_2.y
-                );
-            }
-            mi::neuraylib::tct_float3 tc_arr[2] = {
-                make_float3(uv_raw.x, uv_raw.y, 0.0f),
-                make_float3(uv1_raw.x, uv1_raw.y, 0.0f)
-            };
-            mi::neuraylib::tct_float3 tu_arr[2] = { T_w, T_w };
-            mi::neuraylib::tct_float3 tv_arr[2] = { B_w, B_w };
-            mi::neuraylib::tct_float4_a16 text_res[16] = {};
-            mi::neuraylib::Shading_state_material mdl_state = {};
-            mdl_state.normal = N_w;
-            mdl_state.geom_normal = N_w;
-            mdl_state.position = P_w;
-            mdl_state.animation_time = 0.0f;
-            mdl_state.text_coords = tc_arr;
-            mdl_state.tangent_u = tu_arr;
-            mdl_state.tangent_v = tv_arr;
-            mdl_state.text_results = text_res;
-            mdl_state.ro_data_segment = reinterpret_cast<const char*>(mdl_rec.ro_data_ptr);
-            {
-                const uc_optix::InstXformData& xf_mdl = params.inst_xforms[inst_id];
-                mdl_state.world_to_object = reinterpret_cast<const mi::neuraylib::tct_float4_a16*>(xf_mdl.world_to_obj_rows);
-                mdl_state.object_to_world = reinterpret_cast<const mi::neuraylib::tct_float4_a16*>(xf_mdl.obj_to_world_rows);
-            }
-            mdl_state.object_id = static_cast<mi::neuraylib::tct_int>(inst_id);
-            mdl_state.meters_per_scene_unit = (params.meters_per_unit > 1e-5f) ? params.meters_per_unit : 1.0f;
-            mi::neuraylib::Resource_data res_data = {};
-            res_data.texture_handler = reinterpret_cast<const mi::neuraylib::Texture_handler_base*>(params.mdl_tex_handler);
-            float cut_op = mdl_rec.cutout_const;
-            optixDirectCall<void>(
-                static_cast<unsigned int>(mdl_rec.cutout_idx),
-                &cut_op, &mdl_state, &res_data, reinterpret_cast<const char*>(mdl_rec.arg_block_ptr)
-            );
-            return clampf(cut_op, 0.0f, 1.0f);
-        } else {
-            return clampf(mdl_rec.cutout_const, 0.0f, 1.0f);
-        }
-    }
-#endif
-
     float2 uv = apply_mdl_uv_xform(uv_raw, m[12], m[13]);
     if (has_tex_slot(op_slot)) {
         int op_swiz = (__float2int_rn(m[13].z) >> 8) & 7;
@@ -2484,19 +2524,30 @@ __forceinline__ __device__ float eval_cutout_opacity(
 extern "C" __global__ void __anyhit__cutout() {
     const auto* sbt = reinterpret_cast<const uc_optix::HitGroupSbtData*>(optixGetSbtDataPointer());
     const uc_optix::ProtoGeomData& pg = params.proto_geoms[sbt->material_id];
+#ifdef UC_HAS_MDL
+    if (pg.mdl_mat_slot >= 0
+        && pg.mdl_mat_slot < static_cast<int32_t>(params.num_mdl_materials)
+        && params.mdl_materials != nullptr) {
+        const uc_optix::UcMdlMaterialRecord& mdl_rec = params.mdl_materials[pg.mdl_mat_slot];
+        if (mdl_rec.cutout_idx < 0) {
+            if (mdl_rec.cutout_const >= 0.99f) return;
+            if (mdl_rec.cutout_const < 0.55f) {
+                optixIgnoreIntersection();
+            }
+            return;
+        }
+        float op_mdl = eval_cutout_opacity(pg, optixGetPrimitiveIndex(), optixGetTriangleBarycentrics(), optixGetInstanceId(), true);
+        if (op_mdl < 0.55f) {
+            optixIgnoreIntersection();
+        }
+        return;
+    }
+#endif
     const float4* m = pg.mats9;
     int op_slot = __float2int_rn(m[8].w);
     int mat_flags = __float2int_rn(m[5].w);
     bool is_cutout = (mat_flags & 4) != 0;
-    bool has_mdl_cutout = false;
-#ifdef UC_HAS_MDL
-    has_mdl_cutout = (pg.mdl_mat_slot >= 0
-        && pg.mdl_mat_slot < static_cast<int32_t>(params.num_mdl_materials)
-        && params.mdl_materials != nullptr
-        && (params.mdl_materials[pg.mdl_mat_slot].cutout_idx >= 0
-            || params.mdl_materials[pg.mdl_mat_slot].cutout_const < 0.99f));
-#endif
-    if (!is_cutout && !has_tex_slot(op_slot) && !has_mdl_cutout) return;
+    if (!is_cutout && !has_tex_slot(op_slot)) return;
 
     float op = eval_cutout_opacity(pg, optixGetPrimitiveIndex(), optixGetTriangleBarycentrics(), optixGetInstanceId(), true);
     if (op < 0.55f) {
@@ -2512,29 +2563,46 @@ extern "C" __global__ void __anyhit__shadow_cutout() {
     const auto* sbt = reinterpret_cast<const uc_optix::HitGroupSbtData*>(optixGetSbtDataPointer());
     const uc_optix::ProtoGeomData& pg = params.proto_geoms[sbt->material_id];
     const float4* m = pg.mats9;
+    int op_slot = __float2int_rn(m[8].w);
     int mat_flags = __float2int_rn(m[5].w);
     bool is_cutout = (mat_flags & 4) != 0;
+    float op_base = clampf(m[2].w, 0.0f, 1.0f);
+    float tr_base = clampf(m[5].y, 0.0f, 1.0f);
+
 #ifdef UC_HAS_MDL
     if (pg.mdl_mat_slot >= 0
         && pg.mdl_mat_slot < static_cast<int32_t>(params.num_mdl_materials)
-        && params.mdl_materials != nullptr
-        && (params.mdl_materials[pg.mdl_mat_slot].cutout_idx >= 0
-            || params.mdl_materials[pg.mdl_mat_slot].cutout_const < 0.99f)) {
-        is_cutout = true;
-    }
+        && params.mdl_materials != nullptr) {
+        const uc_optix::UcMdlMaterialRecord& mdl_rec = params.mdl_materials[pg.mdl_mat_slot];
+        if (mdl_rec.cutout_idx < 0) {
+            if (mdl_rec.cutout_const < 0.55f) {
+                optixIgnoreIntersection();
+                return;
+            }
+            if (mdl_rec.cutout_const >= 0.99f && tr_base <= 0.01f) {
+                optixSetPayload_0(__float_as_uint(0.0f));
+                optixSetPayload_1(__float_as_uint(0.0f));
+                optixSetPayload_2(__float_as_uint(0.0f));
+                optixTerminateRay();
+                return;
+            }
+        } else {
+            is_cutout = true;
+        }
+    } else
 #endif
+    if (!is_cutout && !has_tex_slot(op_slot) && op_base >= 0.99f && tr_base <= 0.01f) {
+        // Pure opaque shadow hit fast-path: zero vertex/UV reads
+        optixSetPayload_0(__float_as_uint(0.0f));
+        optixSetPayload_1(__float_as_uint(0.0f));
+        optixSetPayload_2(__float_as_uint(0.0f));
+        optixTerminateRay();
+        return;
+    }
 
     uint32_t tri = optixGetPrimitiveIndex();
     float2 bc = optixGetTriangleBarycentrics();
     uint32_t inst_id = optixGetInstanceId();
-    float w = 1.0f - bc.x - bc.y;
-    uint32_t i0 = tri * 3u;
-    float2 uv = make_float2(
-        w * pg.v4[i0].w + bc.x * pg.v4[i0 + 1u].w + bc.y * pg.v4[i0 + 2u].w,
-        w * pg.n4[i0].w + bc.x * pg.n4[i0 + 1u].w + bc.y * pg.n4[i0 + 2u].w
-    );
-    uv = apply_mdl_uv_xform(uv, m[12], m[13]);
-    int metal_slot = __float2int_rn(m[12].x);
 
     float op = eval_cutout_opacity(pg, tri, bc, inst_id, false);
 
@@ -2548,6 +2616,23 @@ extern "C" __global__ void __anyhit__shadow_cutout() {
         return;
     }
 
+    if (tr_base <= 0.01f && op >= 0.99f) {
+        optixSetPayload_0(__float_as_uint(0.0f));
+        optixSetPayload_1(__float_as_uint(0.0f));
+        optixSetPayload_2(__float_as_uint(0.0f));
+        optixTerminateRay();
+        return;
+    }
+
+    float w = 1.0f - bc.x - bc.y;
+    uint32_t i0 = tri * 3u;
+    float2 uv = make_float2(
+        w * pg.v4[i0].w + bc.x * pg.v4[i0 + 1u].w + bc.y * pg.v4[i0 + 2u].w,
+        w * pg.n4[i0].w + bc.x * pg.n4[i0 + 1u].w + bc.y * pg.n4[i0 + 2u].w
+    );
+    uv = apply_mdl_uv_xform(uv, m[12], m[13]);
+    int metal_slot = __float2int_rn(m[12].x);
+
     float3 vis = make_float3(
         __uint_as_float(optixGetPayload_0()),
         __uint_as_float(optixGetPayload_1()),
@@ -2560,7 +2645,7 @@ extern "C" __global__ void __anyhit__shadow_cutout() {
         metallic *= sample_rough_tex(metal_slot, uv, metallic, (orm_mask & 2) ? 2 : 0, m_swiz);
         metallic = clampf(metallic, 0.0f, 1.0f);
     }
-    float tr = clampf(m[5].y, 0.0f, 1.0f) * (1.0f - metallic);
+    float tr = tr_base * (1.0f - metallic);
 
     if (tr > 0.01f) {
         float3 n_tri = normalize3(f3(pg.n4[i0]) * w + f3(pg.n4[i0 + 1u]) * bc.x + f3(pg.n4[i0 + 2u]) * bc.y);
@@ -2638,7 +2723,6 @@ extern "C" __global__ void __raygen__restir_init() {
     if (params.adaptive_sampling == 1u && params.interactive_mode == 0u && sc > 0u && prev_data.w < -0.5f) {
         if (params.restir_surfaces) {
             uc_optix::ReSTIRSurface empty_s = {};
-            empty_s.f0_valid.w = 0.0f;
             params.restir_surfaces[out_i] = empty_s;
         }
         return;
@@ -2672,8 +2756,8 @@ extern "C" __global__ void __raygen__restir_init() {
         write_pixel_motion(out_i, dim.x, dim.y, cu_unj, cv_unj, ro, rd, re_z, -1.0f, 0.0f, 0u, bary, 0u, 0u, make_float3(0.0f, 1.0f, 0.0f));
         float3 sky = (params.show_dome_bg == 1 && params.has_dome_light != 0) ? sample_dome(rd) : f3(params.bg_color);
         write_pixel_progressive(out_i, params.restir_accum_count, 1u, prev_data, prev_a, sky, 0.0f, make_float3(0.0f, 1.0f, 0.0f), -1.0f, make_float3(0.0f, 0.0f, 0.0f), 0.0f);
-        if (params.demod_out) params.demod_out[out_i] = make_float4(sky.x, sky.y, sky.z, 1.0f);
-        if (params.spec_albedo_out) params.spec_albedo_out[out_i] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        if (params.demod_out) params.demod_out[out_i] = uc_optix::pack_h4(sky.x, sky.y, sky.z, 1.0f);
+        if (params.spec_albedo_out) params.spec_albedo_out[out_i] = uc_optix::pack_h4(0.0f, 0.0f, 0.0f, 1.0f);
         if (params.restir_surfaces) { uc_optix::ReSTIRSurface es = {}; params.restir_surfaces[out_i] = es; }
         if (params.di_init) params.di_init[out_i] = uc_optix::di_make_empty();
         if (params.gi_init) params.gi_init[out_i] = uc_optix::gi_make_empty();
@@ -2705,11 +2789,18 @@ extern "C" __global__ void __raygen__restir_init() {
             float st, sHit;
             uint32_t sTri = 0u, sInst = 0u, sProto = 0u;
             float2 sBary = make_float2(0.0f, 0.0f);
-            float ju = (sc == 0u && s == 0u) ? 0.0f : (fractf(qx + static_cast<float>(sc + s) * 0.7548776662f) - 0.5f);
-            float jv = (sc == 0u && s == 0u) ? 0.0f : (fractf(qy + static_cast<float>(sc + s) * 0.5698402910f) - 0.5f);
-            float su, sv, sre_z; float3 sro, srd;
-            compute_camera_ray(idx.x, idx.y, res_w, res_h, ju, jv, su, sv, sro, srd, sre_z);
-            rad_sum += trace_path(sro, srd, rng, sN, st, sAlb, sHit, sTri, sBary, sInst, sProto);
+            if (s == 0u) {
+                rad_sum += trace_path(
+                    ro, rd, rng, sN, st, sAlb, sHit, sTri, sBary, sInst, sProto,
+                    false, -1, 1.0f, true, hit_t, hit_tri, bary, inst_id, proto_id
+                );
+            } else {
+                float ju = fractf(qx + static_cast<float>(sc + s) * 0.7548776662f) - 0.5f;
+                float jv = fractf(qy + static_cast<float>(sc + s) * 0.5698402910f) - 0.5f;
+                float su, sv, sre_z; float3 sro, srd;
+                compute_camera_ray(idx.x, idx.y, res_w, res_h, ju, jv, su, sv, sro, srd, sre_z);
+                rad_sum += trace_path(sro, srd, rng, sN, st, sAlb, sHit, sTri, sBary, sInst, sProto);
+            }
             if (sHit > 0.5f) ++hit_cnt;
             if (s == 0u) { prim_N = sN; prim_t = st; prim_alb = sAlb; prim_hit = sHit; }
         }
@@ -2728,9 +2819,9 @@ extern "C" __global__ void __raygen__restir_init() {
                 rad_for_demod.y / alb_out.y,
                 rad_for_demod.z / alb_out.z
             );
-            params.demod_out[out_i] = make_float4(dm.x, dm.y, dm.z, 1.0f);
+            params.demod_out[out_i] = uc_optix::pack_h4(dm.x, dm.y, dm.z, 1.0f);
         }
-        if (params.spec_albedo_out) params.spec_albedo_out[out_i] = make_float4(F_V.x, F_V.y, F_V.z, roughness);
+        if (params.spec_albedo_out) params.spec_albedo_out[out_i] = uc_optix::pack_h4(F_V.x, F_V.y, F_V.z, roughness);
         if (params.restir_surfaces) { uc_optix::ReSTIRSurface es = {}; params.restir_surfaces[out_i] = es; }
         if (params.di_init) params.di_init[out_i] = uc_optix::di_make_empty();
         if (params.gi_init) params.gi_init[out_i] = uc_optix::gi_make_empty();
@@ -2745,17 +2836,12 @@ extern "C" __global__ void __raygen__restir_init() {
     float3 coat_col = clamp3(f3(hit_m[9]), 0.0f, 1.0f);
     float coat_r = clampf(hit_m[10].x, 0.04f, 1.0f);
     float coat_ior = fmaxf(hit_m[10].y, 1.0f);
-    uc_optix::ReSTIRSurface surf;
-    surf.p_rough = make_float4(P.x, P.y, P.z, roughness);
-    surf.n_met = make_float4(N.x, N.y, N.z, metallic);
-    surf.gn_spec = make_float4(geom_N.x, geom_N.y, geom_N.z, spec_prob);
-    surf.alb_dw = make_float4(base_col.x, base_col.y, base_col.z, 1.0f);
-    surf.f0_valid = make_float4(F0.x, F0.y, F0.z, 1.0f);
-    surf.em_pad = make_float4(prim_em.x, prim_em.y, prim_em.z, coat_ior);
-    surf.coat_col_w = make_float4(coat_col.x, coat_col.y, coat_col.z, coat_w);
-    surf.coat_r_pad = make_float4(coat_r, 0.0f, 0.0f, 0.0f);
+    uc_optix::ReSTIRSurface surf = uc_optix::make_restir_surface(
+        P, N, geom_N, roughness, metallic, spec_prob, 1.0f, 1.0f,
+        base_col, F0, prim_em, coat_col, coat_w, coat_r, coat_ior
+    );
     params.restir_surfaces[out_i] = surf;
-    if (params.spec_albedo_out) params.spec_albedo_out[out_i] = make_float4(F_V.x, F_V.y, F_V.z, roughness);
+    if (params.spec_albedo_out) params.spec_albedo_out[out_i] = uc_optix::pack_h4(F_V.x, F_V.y, F_V.z, roughness);
 
     // Update primary albedo & G-buffer immediately
     const uint32_t r_sc = params.restir_accum_count;
@@ -2857,9 +2943,9 @@ extern "C" __global__ void __raygen__restir_init() {
     }
     if (params.di_init) params.di_init[out_i] = di_res;
 
-    // --- ReSTIR GI 1-Bounce RIS (1 ray when interactive, up to 4 rays when stationary spf > 1) ---
+    // --- ReSTIR GI 1-Bounce RIS (1 ray on interactive/heavy frames, up to 2 on fast stationary) ---
     uc_optix::ReSTIRGIReservoir gi_res = uc_optix::gi_make_empty();
-    uint32_t gi_spp = (params.interactive_mode == 0u) ? min(spf, 4u) : 1u;
+    uint32_t gi_spp = (params.interactive_mode == 0u && params.spf >= 3u) ? 2u : 1u;
     float win_ph_gi = 0.0f;
     for (uint32_t gs = 0u; gs < gi_spp; ++gs) {
         float3 next_dir;
@@ -2962,8 +3048,8 @@ extern "C" __global__ void __raygen__restir_init() {
         L_s = uc_optix::safe_vec3_di(L_s);
         uc_optix::ReSTIRGIReservoir cand_gi;
         cand_gi.x_s_valid = make_float4(x_s.x, x_s.y, x_s.z, 1.0f);
-        cand_gi.n_s_lum = make_float4(n_s.x, n_s.y, n_s.z, uc_optix::di_lum(L_s));
-        cand_gi.rad_wsum = make_float4(L_s.x, L_s.y, L_s.z, 0.0f);
+        uc_optix::gi_set_n_rad(cand_gi, n_s, L_s);
+        uc_optix::gi_set_wsum(cand_gi, 0.0f);
         float3 gL, gContrib; float gDist = 0.0f;
         float ph_gi = uc_optix::gi_eval_target_and_contrib(cand_gi, surf, V, params.enable_diffuse, params.enable_specular, gL, gDist, gContrib);
         cand_gi.state = make_float4(0.0f, ph_gi, 1.0f, brdf_pdf);
@@ -2986,19 +3072,18 @@ extern "C" __global__ void __raygen__restir_reuse() {
 
     const uint32_t out_i = idx.y * dim.x + idx.x;
     const uc_optix::ReSTIRSurface surf = params.restir_surfaces[out_i];
-    if (surf.f0_valid.w < 0.5f) return;
+    if (uc_optix::surf_valid(surf) < 0.5f) return;
 
     const uint32_t sc = params.sample_index;
     const uint32_t spf = max(params.spf, 1u);
     float4 prev_data = (sc > 0u) ? params.color_out[out_i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 prev_a = (sc > 0u) ? params.albedo_out[out_i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    float3 P = f3(surf.p_rough);
-    float3 N = f3(surf.n_met);
-    float3 geom_N = f3(surf.gn_spec);
+    float3 P = uc_optix::surf_P(surf);
+    float3 N = uc_optix::surf_N(surf);
+    float3 geom_N = uc_optix::surf_gN(surf);
     const float3 ortho_V = normalize3(make_float3(params.inv_view[2].x, params.inv_view[2].y, params.inv_view[2].z));
     float3 V = (params.is_ortho != 0) ? ortho_V : normalize3(f3(params.eye_pos) - P);
-    float3 base_col = f3(surf.alb_dw);
     float hit_t = params.normal_depth_out[out_i].w;
     if (hit_t <= 0.0f) hit_t = sqrtf(fmaxf(dot3(f3(params.eye_pos) - P, f3(params.eye_pos) - P), 1e-6f));
 
@@ -3013,7 +3098,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
     // 1. Temporal Reuse (skip on stationary reset sc == 0 so light/material edits start fresh)
     bool allow_temporal = (params.interactive_mode != 0u) || (sc > 0u);
     if (allow_temporal && params.prev_eye_pos.w >= 0.5f && params.motion_out != nullptr && params.di_res_in != nullptr && params.gi_res_in != nullptr) {
-        float4 mv = params.motion_out[out_i];
+        float4 mv = uc_optix::unpack_h4(params.motion_out[out_i]);
         if (mv.w > 0.5f) {
             float cu = (static_cast<float>(idx.x) + 0.5f) / static_cast<float>(dim.x);
             float cv = (static_cast<float>(idx.y) + 0.5f) / static_cast<float>(dim.y);
@@ -3049,7 +3134,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
                 if (p_gi.x_s_valid.w > 0.5f && p_gi.state.x > 0.0f) {
                     float3 gL, gC; float gD = 0.0f;
                     float ph_gt = uc_optix::gi_eval_target_and_contrib(p_gi, surf, V, params.enable_diffuse, params.enable_specular, gL, gD, gC);
-                    float jac = (gD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, P, f3(p_gi.x_s_valid), f3(p_gi.n_s_lum));
+                    float jac = (gD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, P, f3(p_gi.x_s_valid), uc_optix::gi_get_n(p_gi));
                     if (ph_gt > 0.0f && jac > 0.0f && isfinite(ph_gt * jac)) {
                         w_gt = ph_gt * jac * p_gi.state.x * gm_hist;
                     }
@@ -3077,10 +3162,10 @@ extern "C" __global__ void __raygen__restir_reuse() {
         if (n_idx == out_i) continue;
 
         const uc_optix::ReSTIRSurface n_surf = params.restir_surfaces[n_idx];
-        if (n_surf.f0_valid.w < 0.5f) continue;
-        if (dot3(N, f3(n_surf.n_met)) < 0.90f) continue;
-        if (fabsf(surf.p_rough.w - n_surf.p_rough.w) > 0.25f) continue;
-        if (fabsf(surf.n_met.w - n_surf.n_met.w) > 0.25f) continue;
+        if (uc_optix::surf_valid(n_surf) < 0.5f) continue;
+        if (dot3(N, uc_optix::surf_N(n_surf)) < 0.90f) continue;
+        if (fabsf(uc_optix::surf_rough(surf) - uc_optix::surf_rough(n_surf)) > 0.25f) continue;
+        if (fabsf(uc_optix::surf_met(surf) - uc_optix::surf_met(n_surf)) > 0.25f) continue;
         float n_depth = params.normal_depth_out[n_idx].w;
         if (n_depth <= 0.0f || fabsf(hit_t - n_depth) / fmaxf(hit_t, 0.25f) > 0.08f) continue;
 
@@ -3112,7 +3197,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
             if (n_gi.x_s_valid.w > 0.5f && n_gi.state.x > 0.0f) {
                 float3 gL, gC; float gD = 0.0f;
                 float ph_gs = uc_optix::gi_eval_target_and_contrib(n_gi, surf, V, params.enable_diffuse, params.enable_specular, gL, gD, gC);
-                float jac_s = (gD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, f3(n_surf.p_rough), f3(n_gi.x_s_valid), f3(n_gi.n_s_lum));
+                float jac_s = (gD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, uc_optix::surf_P(n_surf), f3(n_gi.x_s_valid), uc_optix::gi_get_n(n_gi));
                 if (ph_gs > 0.0f && jac_s > 0.0f && isfinite(ph_gs * jac_s)) {
                     w_gs = ph_gs * jac_s * fminf(n_gi.state.x, 250.0f) * gm_s;
                 }
@@ -3125,7 +3210,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
 
     // 3. Finalize with Unbiased Spatial Visibility Z MIS + Trace Final Visibility Rays
     float eps_s = fmaxf(hit_t * 0.0005f, 0.002f);
-    float3 total_rad = f3(surf.em_pad);
+    float3 total_rad = uc_optix::surf_em(surf);
 
     int di_e = static_cast<int>(rintf(di_acc.pos_type.w));
     bool has_di_lt = (params.d_lights != nullptr && di_e >= 0 && static_cast<uint32_t>(di_e) < params.num_lights);
@@ -3142,15 +3227,16 @@ extern "C" __global__ void __raygen__restir_reuse() {
             for (int k = 0; k < sp_cnt; ++k) {
                 if (sp_m_di[k] <= 0.0f) continue;
                 const uc_optix::ReSTIRSurface ns = params.restir_surfaces[sp_n_idx[k]];
-                float3 nP = f3(ns.p_rough);
+                float3 nP = uc_optix::surf_P(ns);
+                float3 ngN = uc_optix::surf_gN(ns);
                 float3 nV = (params.is_ortho != 0) ? ortho_V : normalize3(f3(params.eye_pos) - nP);
                 float3 nL, nC; float nD = 0.0f;
                 if (uc_optix::di_eval_target_pdf(di_acc, ns, nV, params.enable_diffuse, params.enable_specular, nL, nD, nC, di_dm, di_sm) > 0.0f) {
                     float nd = params.normal_depth_out[sp_n_idx[k]].w;
                     float neps = fmaxf(nd * 0.0005f, 0.002f);
                     float3 nsh = has_di_lt
-                        ? eval_optix_light_shadow(params.d_lights[di_e], nP + f3(ns.gn_spec) * neps, nL, fmaxf(nD - 0.01f, 0.02f))
-                        : trace_shadow(nP + f3(ns.gn_spec) * neps, nL, fmaxf(nD - 0.01f, 0.02f));
+                        ? eval_optix_light_shadow(params.d_lights[di_e], nP + ngN * neps, nL, fmaxf(nD - 0.01f, 0.02f))
+                        : trace_shadow(nP + ngN * neps, nL, fmaxf(nD - 0.01f, 0.02f));
                     if (max3(nsh) > 0.002f) z_di += sp_m_di[k];
                 }
             }
@@ -3172,25 +3258,28 @@ extern "C" __global__ void __raygen__restir_reuse() {
 
     float3 giL, giC; float giD = 0.0f;
     float gi_ph = uc_optix::gi_eval_target_and_contrib(gi_acc, surf, V, params.enable_diffuse, params.enable_specular, giL, giD, giC);
-    if (gi_acc.rad_wsum.w > 0.0f && gi_ph > 0.0f) {
+    if (uc_optix::gi_get_wsum(gi_acc) > 0.0f && gi_ph > 0.0f) {
         float max_gd = (giD > 5000.0f) ? 1e6f : fmaxf(giD - eps_s * 2.0f, 0.02f);
         float3 sh_gi = trace_shadow(P + geom_N * eps_s, giL, max_gd);
         if (max3(sh_gi) > 0.002f) {
             float z_gi = z_gi_base;
+            float3 gi_n_s = uc_optix::gi_get_n(gi_acc);
             for (int k = 0; k < sp_cnt; ++k) {
                 if (sp_m_gi[k] <= 0.0f) continue;
                 const uc_optix::ReSTIRSurface ns = params.restir_surfaces[sp_n_idx[k]];
-                float3 nP = f3(ns.p_rough);
+                float3 nP = uc_optix::surf_P(ns);
+                float3 ngN = uc_optix::surf_gN(ns);
+                float3 nsN = uc_optix::surf_N(ns);
                 float3 nV = (params.is_ortho != 0) ? ortho_V : normalize3(f3(params.eye_pos) - nP);
                 float3 nL, nC; float nD = 0.0f;
                 if (uc_optix::gi_eval_target_and_contrib(gi_acc, ns, nV, params.enable_diffuse, params.enable_specular, nL, nD, nC) > 0.0f) {
-                    if (dot3(f3(ns.gn_spec), nL) > 0.001f && dot3(f3(ns.n_met), nL) > 0.001f) {
-                        float jac_k = (nD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, nP, f3(gi_acc.x_s_valid), f3(gi_acc.n_s_lum));
+                    if (dot3(ngN, nL) > 0.001f && dot3(nsN, nL) > 0.001f) {
+                        float jac_k = (nD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, nP, f3(gi_acc.x_s_valid), gi_n_s);
                         if (jac_k > 0.0f) {
                             float nd = params.normal_depth_out[sp_n_idx[k]].w;
                             float neps = fmaxf(nd * 0.0005f, 0.002f);
                             float max_ngd = (nD > 5000.0f) ? 1e6f : fmaxf(nD - neps * 2.0f, 0.02f);
-                            float3 nsh = trace_shadow(nP + f3(ns.gn_spec) * neps, nL, max_ngd);
+                            float3 nsh = trace_shadow(nP + ngN * neps, nL, max_ngd);
                             if (max3(nsh) > 0.002f) z_gi += sp_m_gi[k];
                         }
                     }
@@ -3200,12 +3289,12 @@ extern "C" __global__ void __raygen__restir_reuse() {
             uc_optix::gi_finalize_reservoir(gi_acc, gi_ph);
             total_rad += uc_optix::safe_vec3_di(giC * gi_acc.state.x * sh_gi);
         } else {
-            gi_acc.rad_wsum.w = 0.0f;
+            uc_optix::gi_set_wsum(gi_acc, 0.0f);
             gi_acc.state.x = 0.0f;
             gi_acc.state.y = 0.0f;
         }
     } else {
-        gi_acc.rad_wsum.w = 0.0f;
+        uc_optix::gi_set_wsum(gi_acc, 0.0f);
         gi_acc.state.x = 0.0f;
         gi_acc.state.y = 0.0f;
     }
@@ -3224,7 +3313,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
         float3 alb_eff = make_float3(fmaxf(f3(params.albedo_out[out_i]).x, 0.03f), fmaxf(f3(params.albedo_out[out_i]).y, 0.03f), fmaxf(f3(params.albedo_out[out_i]).z, 0.03f));
         float3 demod = make_float3(total_rad.x / alb_eff.x, total_rad.y / alb_eff.y, total_rad.z / alb_eff.z);
         demod = uc_optix::safe_vec3_di(demod);
-        params.demod_out[out_i] = make_float4(demod.x, demod.y, demod.z, 1.0f);
+        params.demod_out[out_i] = uc_optix::pack_h4(demod.x, demod.y, demod.z, 1.0f);
     }
 
     write_pixel_progressive(out_i, params.restir_accum_count, 1u, prev_data, prev_a, total_rad, 1.0f, N, hit_t, f3(params.albedo_out[out_i]), 1.0f);

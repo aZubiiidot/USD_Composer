@@ -58,10 +58,13 @@ class TextureManager:
     _cache_meta: Dict[Tuple[int, str], Dict[str, Any]] = {}
     _array_cache: "OrderedDict[Tuple, int]" = OrderedDict()
     _array_vram_bytes: Dict[Tuple, int] = {}
-    _dome_peak_cache: Dict[str, Tuple[List[Tuple[Tuple[float, float, float], Tuple[float, float, float], float]], float]] = {}
-    _dome_cdf_data_cache: Dict[str, np.ndarray] = {}
+    _dome_peak_cache: Dict[Any, Tuple[List[Tuple[Tuple[float, float, float], Tuple[float, float, float], float]], float]] = {}
+    _dome_cdf_data_cache: Dict[Any, np.ndarray] = {}
     _dome_cdf_gl_cache: Dict[Tuple[int, Any], int] = {}
     _dome_ibl_cache: Dict[Tuple[int, str, str, bool, int], Dict[str, object]] = {}
+    _hdr_cpu_cache: "OrderedDict[Tuple[str, int, int], np.ndarray]" = OrderedDict()
+    _hdr_cpu_lock: threading.Lock = threading.Lock()
+    _HDR_CPU_CACHE_MAX: int = 4
     _ies_profile_cache: Dict[str, Optional[np.ndarray]] = {}
     _ies_lut_gl_cache: Dict[Tuple[int, Tuple[str, ...]], int] = {}
     _brdf_lut_cache: Dict[int, int] = {}
@@ -69,6 +72,9 @@ class TextureManager:
     _ocio_lut_gl_cache: Dict[Tuple[int, str, str, str, int], int] = {}
     _dds_lock_guard: threading.Lock = threading.Lock()
     _dds_path_locks: Dict[str, threading.Lock] = {}
+    _dds_prewarm_lock: threading.Lock = threading.Lock()
+    _dds_prewarm_seen: Set[str] = set()
+    _dds_prewarm_futures: Set[Any] = set()
 
     CDF_W: int = 512
     CDF_H: int = 256
@@ -240,6 +246,8 @@ class TextureManager:
         cls._dome_peak_cache.clear()
         cls._dome_cdf_data_cache.clear()
         cls._dome_cdf_gl_cache.clear()
+        with cls._dds_prewarm_lock:
+            cls._dds_prewarm_seen.clear()
         cls._dome_ibl_cache.clear()
         cls._ies_lut_gl_cache.clear()
         cls._brdf_lut_cache.clear()
@@ -247,6 +255,8 @@ class TextureManager:
         cls._ocio_lut_gl_cache.clear()
         cls._bc_caps_cache.clear()
         cls._probe_cache.clear()
+        with cls._hdr_cpu_lock:
+            cls._hdr_cpu_cache.clear()
         _HGLRC_ACTIVE_TOKEN.clear()
 
     @classmethod
@@ -294,22 +304,81 @@ class TextureManager:
             return None
 
     @classmethod
+    def _load_hdr_float_raw(cls, file_path: Optional[str]) -> Optional[np.ndarray]:
+        """Thread-safe CPU load + bounded cache of flipped float32 HDR/EXR image (3 or 4 channels)."""
+        if not file_path or not os.path.exists(file_path):
+            return None
+        norm_path = os.path.normpath(os.path.abspath(file_path))
+        try:
+            st = os.stat(norm_path)
+            cache_k = (norm_path, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
+        except Exception:
+            cache_k = (norm_path, 0, 0)
+
+        with cls._hdr_cpu_lock:
+            cached = cls._hdr_cpu_cache.get(cache_k)
+            if cached is not None:
+                cls._hdr_cpu_cache.move_to_end(cache_k)
+                return cached
+
+        arr = None
+        try:
+            import OpenImageIO as oiio
+            inp = oiio.ImageInput.open(norm_path)
+            if inp:
+                spec = inp.spec()
+                w, h, nch = int(spec.width), int(spec.height), int(spec.nchannels)
+                raw = inp.read_image("float")
+                inp.close()
+                if raw is not None and w > 0 and h > 0:
+                    raw = np.flipud(np.asarray(raw, dtype=np.float32))
+                    if nch == 1:
+                        arr = np.ascontiguousarray(np.repeat(raw.reshape(h, w, 1), 3, axis=2), dtype=np.float32)
+                    elif nch >= 4:
+                        arr = np.ascontiguousarray(raw[:, :, :4], dtype=np.float32)
+                    else:
+                        arr = np.ascontiguousarray(raw[:, :, :3], dtype=np.float32)
+        except Exception:
+            arr = None
+
+        if arr is None:
+            try:
+                from PIL import Image
+                img = Image.open(norm_path).convert("RGB").transpose(Image.FLIP_TOP_BOTTOM)
+                arr = np.ascontiguousarray(np.asarray(img, dtype=np.float32) / 255.0, dtype=np.float32)
+            except Exception as _exc:
+                _LOGGER.debug("_load_hdr_float_raw failed for '%s': %s", file_path, _exc)
+                return None
+
+        if arr is not None:
+            with cls._hdr_cpu_lock:
+                cls._hdr_cpu_cache[cache_k] = arr
+                cls._hdr_cpu_cache.move_to_end(cache_k)
+                while len(cls._hdr_cpu_cache) > cls._HDR_CPU_CACHE_MAX:
+                    cls._hdr_cpu_cache.popitem(last=False)
+        return arr
+
+    @classmethod
     def _downsample_hdr_grid(cls, pixels: np.ndarray, out_h: int = 64, out_w: int = 128) -> np.ndarray:
-        """Energy-conserving box downsample of float RGB(A) image into (out_h, out_w, 3)."""
+        """Vectorized energy-conserving box downsample of float RGB(A) image into (out_h, out_w, 3)."""
         h, w = pixels.shape[:2]
         rgb = np.asarray(pixels[:, :, :3], dtype=np.float32)
+        if h == out_h and w == out_w:
+            return np.ascontiguousarray(rgb, dtype=np.float32)
         if h >= out_h and w >= out_w and (h % out_h) == 0 and (w % out_w) == 0:
             by, bx = h // out_h, w // out_w
             return rgb.reshape(out_h, by, out_w, bx, 3).mean(axis=(1, 3)).astype(np.float32)
-        ys = np.linspace(0, h, out_h + 1, dtype=np.int32)
-        xs = np.linspace(0, w, out_w + 1, dtype=np.int32)
-        out = np.empty((out_h, out_w, 3), dtype=np.float32)
-        for iy in range(out_h):
-            y0, y1 = int(ys[iy]), max(int(ys[iy + 1]), int(ys[iy]) + 1)
-            for ix in range(out_w):
-                x0, x1 = int(xs[ix]), max(int(xs[ix + 1]), int(xs[ix]) + 1)
-                out[iy, ix] = rgb[y0:y1, x0:x1].mean(axis=(0, 1))
-        return out
+        if h >= out_h and w >= out_w:
+            ys = (np.arange(out_h + 1, dtype=np.int64) * h) // out_h
+            xs = (np.arange(out_w + 1, dtype=np.int64) * w) // out_w
+            col_sums = np.add.reduceat(rgb, xs[:-1], axis=1)
+            box_sums = np.add.reduceat(col_sums, ys[:-1], axis=0)
+            cy = (ys[1:] - ys[:-1])[:, None, None].astype(np.float32)
+            cx = (xs[1:] - xs[:-1])[None, :, None].astype(np.float32)
+            return np.ascontiguousarray(box_sums / (cy * cx), dtype=np.float32)
+        yi = np.clip((np.arange(out_h, dtype=np.int64) * h) // out_h, 0, max(0, h - 1))
+        xi = np.clip((np.arange(out_w, dtype=np.int64) * w) // out_w, 0, max(0, w - 1))
+        return np.ascontiguousarray(rgb[yi[:, None], xi[None, :]], dtype=np.float32)
 
     @classmethod
     def _build_dome_cdf(cls, norm_path: str, sub: np.ndarray) -> np.ndarray:
@@ -564,32 +633,32 @@ class TextureManager:
             cls._dome_cdf_gl_cache.pop(cdf_key, None)
         if cache_k not in cls._dome_cdf_data_cache:
             if fmt == 0:
-                cls.get_texture(file_path)
+                raw_pixels = cls._load_hdr_float_raw(norm_path)
+                if raw_pixels is not None:
+                    cls._analyze_dome_peaks(norm_path, raw_pixels, dome_format=0)
+                else:
+                    cls.get_texture(file_path)
             else:
-                # Decode once for non-latlong dome projection
-                raw_pixels = None
-                try:
-                    import OpenImageIO as oiio
-                    inp = oiio.ImageInput.open(norm_path)
-                    if inp:
-                        spec = inp.spec()
-                        w, h, nch = int(spec.width), int(spec.height), int(spec.nchannels)
-                        raw = inp.read_image("float")
-                        inp.close()
-                        if raw is not None and w > 0 and h > 0:
-                            raw = np.flipud(np.asarray(raw, dtype=np.float32))
-                            raw_pixels = np.repeat(raw.reshape(h, w, 1), 3, axis=2) if nch == 1 else raw[:, :, :3]
-                except Exception:
-                    raw_pixels = None
-                if raw_pixels is None:
-                    try:
-                        from PIL import Image
-                        img = Image.open(norm_path).convert("RGB").transpose(Image.FLIP_TOP_BOTTOM)
-                        raw_pixels = np.asarray(img, dtype=np.float32) / 255.0
-                    except Exception:
-                        raw_pixels = None
+                raw_pixels = cls._load_hdr_float_raw(norm_path)
                 if raw_pixels is not None:
                     cls._analyze_dome_peaks(norm_path, raw_pixels, dome_format=fmt)
+        return cls._upload_dome_cdf_gl(norm_path, fmt, ctx_id)
+
+    @classmethod
+    def _upload_dome_cdf_gl(cls, norm_path: str, dome_format: int = 0, ctx_id: Optional[int] = None) -> Optional[int]:
+        fmt = int(dome_format)
+        cache_k = norm_path if fmt == 0 else (norm_path, fmt)
+        if ctx_id is None:
+            ctx_id = _current_gl_ctx_id()
+        cdf_key = (ctx_id, cache_k)
+        if cdf_key in cls._dome_cdf_gl_cache:
+            tid = cls._dome_cdf_gl_cache[cdf_key]
+            try:
+                if GL.glIsTexture(tid):
+                    return tid
+            except Exception as _exc:
+                _LOGGER.debug("glIsTexture check failed for Dome CDF: %s", _exc)
+            cls._dome_cdf_gl_cache.pop(cdf_key, None)
         cdf_data = cls._dome_cdf_data_cache.get(cache_k)
         if cdf_data is None:
             return None
@@ -609,8 +678,56 @@ class TextureManager:
             cls._dome_cdf_gl_cache[cdf_key] = tid
             return tid
         except Exception as e:
-            print(f"[TextureManager Dome CDF GL Error] '{file_path}': {e}")
+            print(f"[TextureManager Dome CDF GL Error] '{norm_path}': {e}")
             return None
+
+    @classmethod
+    def peek_dome_cdf_texture(cls, file_path: Optional[str], dome_format: int = 0) -> Optional[int]:
+        """Returns cached GL CDF texture if already uploaded on current context without disk I/O."""
+        if not file_path:
+            return None
+        fmt = int(dome_format)
+        norm_path = os.path.normpath(os.path.abspath(file_path))
+        cache_k = norm_path if fmt == 0 else (norm_path, fmt)
+        ctx_id = _current_gl_ctx_id()
+        cdf_key = (ctx_id, cache_k)
+        tid = cls._dome_cdf_gl_cache.get(cdf_key)
+        if tid:
+            try:
+                if GL.glIsTexture(tid):
+                    return tid
+            except Exception as _exc:
+                _LOGGER.debug("glIsTexture check failed for peek_dome_cdf_texture: %s", _exc)
+            cls._dome_cdf_gl_cache.pop(cdf_key, None)
+        return None
+
+    @classmethod
+    def peek_dome_peaks(cls, file_path: Optional[str], dome_format: int = 0) -> Tuple[List[Tuple[Tuple[float, float, float], Tuple[float, float, float], float]], float]:
+        if not file_path:
+            return ([], 1.0)
+        fmt = int(dome_format)
+        norm_path = os.path.normpath(os.path.abspath(file_path))
+        cache_k = norm_path if fmt == 0 else (norm_path, fmt)
+        return cls._dome_peak_cache.get(cache_k, ([], 1.0))
+
+    @classmethod
+    def peek_texture(cls, file_path: Optional[str]) -> Optional[int]:
+        """Returns cached GL 2D texture if already uploaded on current context without disk I/O."""
+        if not file_path:
+            return None
+        norm_path = os.path.normpath(os.path.abspath(file_path))
+        ctx_id = _current_gl_ctx_id()
+        ctx_key = (ctx_id, norm_path)
+        tid = cls._cache.get(ctx_key)
+        if tid:
+            try:
+                if GL.glIsTexture(tid):
+                    return tid
+            except Exception as _exc:
+                _LOGGER.debug("glIsTexture check failed for peek_texture: %s", _exc)
+            cls._cache.pop(ctx_key, None)
+            cls._cache_meta.pop(ctx_key, None)
+        return None
 
     @classmethod
     def get_dome_peaks(cls, file_path: str, dome_format: int = 0) -> Tuple[List[Tuple[Tuple[float, float, float], Tuple[float, float, float], float]], float]:
@@ -621,10 +738,9 @@ class TextureManager:
         cache_k = norm_path if fmt == 0 else (norm_path, fmt)
         if cache_k in cls._dome_peak_cache:
             return cls._dome_peak_cache[cache_k]
-        if fmt == 0:
-            cls.get_texture(file_path)
-        else:
-            cls.get_dome_cdf_texture(file_path, dome_format=fmt)
+        raw_pixels = cls._load_hdr_float_raw(norm_path)
+        if raw_pixels is not None:
+            cls._analyze_dome_peaks(norm_path, raw_pixels, dome_format=fmt)
         return cls._dome_peak_cache.get(cache_k, ([], 1.0))
 
     @classmethod
@@ -732,34 +848,48 @@ class TextureManager:
         w, h = 0, 0
         is_float = False
 
-        # 1. Try OpenImageIO (supports EXR, HDR, HDRI, TX, TIF, PNG, JPG, etc.)
-        try:
-            import OpenImageIO as oiio
-            inp = oiio.ImageInput.open(norm_path)
-            if inp:
-                spec = inp.spec()
-                w, h = int(spec.width), int(spec.height)
-                nch = int(spec.nchannels)
-                fmt_str = str(spec.format).lower()
-                is_float = is_hdr_ext or ("float" in fmt_str) or ("half" in fmt_str) or ("double" in fmt_str)
-                read_fmt = "float" if is_float else "uint8"
-                raw_pixels = inp.read_image(read_fmt)
-                inp.close()
-                if raw_pixels is not None and w > 0 and h > 0:
-                    dt = np.float32 if is_float else np.uint8
-                    alpha_val = np.float32(1.0) if is_float else np.uint8(255)
-                    raw_pixels = np.ascontiguousarray(np.flipud(np.asarray(raw_pixels, dtype=dt)), dtype=dt)
-                    if nch == 1:
-                        pixels = np.repeat(raw_pixels.reshape(h, w, 1), 4, axis=2)
-                        pixels[:, :, 3] = alpha_val
-                    elif nch == 3:
-                        pixels = np.dstack([raw_pixels, np.full((h, w, 1), alpha_val, dtype=dt)])
-                    elif nch >= 4:
-                        pixels = np.ascontiguousarray(raw_pixels[:, :, :4], dtype=dt)
-                    if is_float:
-                        cls._analyze_dome_peaks(norm_path, pixels)
-        except Exception:
-            pixels = None
+        # 1a. Fast shared HDR CPU cache check (eliminates double OIIO decode for EXR/HDR dome maps)
+        if is_hdr_ext:
+            raw_hdr = cls._load_hdr_float_raw(norm_path)
+            if raw_hdr is not None:
+                h, w, ch = raw_hdr.shape[:3]
+                is_float = True
+                if ch >= 4:
+                    pixels = np.ascontiguousarray(raw_hdr[:, :, :4], dtype=np.float32)
+                else:
+                    pixels = np.dstack([raw_hdr[:, :, :3], np.ones((h, w, 1), dtype=np.float32)])
+                if norm_path not in cls._dome_peak_cache or norm_path not in cls._dome_cdf_data_cache:
+                    cls._analyze_dome_peaks(norm_path, pixels, dome_format=0)
+
+        # 1b. General OpenImageIO path for non-HDR or fallback
+        if pixels is None:
+            try:
+                import OpenImageIO as oiio
+                inp = oiio.ImageInput.open(norm_path)
+                if inp:
+                    spec = inp.spec()
+                    w, h = int(spec.width), int(spec.height)
+                    nch = int(spec.nchannels)
+                    fmt_str = str(spec.format).lower()
+                    is_float = is_hdr_ext or ("float" in fmt_str) or ("half" in fmt_str) or ("double" in fmt_str)
+                    read_fmt = "float" if is_float else "uint8"
+                    raw_pixels = inp.read_image(read_fmt)
+                    inp.close()
+                    if raw_pixels is not None and w > 0 and h > 0:
+                        dt = np.float32 if is_float else np.uint8
+                        alpha_val = np.float32(1.0) if is_float else np.uint8(255)
+                        raw_pixels = np.ascontiguousarray(np.flipud(np.asarray(raw_pixels, dtype=dt)), dtype=dt)
+                        if nch == 1:
+                            pixels = np.repeat(raw_pixels.reshape(h, w, 1), 4, axis=2)
+                            pixels[:, :, 3] = alpha_val
+                        elif nch == 3:
+                            pixels = np.dstack([raw_pixels, np.full((h, w, 1), alpha_val, dtype=dt)])
+                        elif nch >= 4:
+                            pixels = np.ascontiguousarray(raw_pixels[:, :, :4], dtype=dt)
+                        if is_float and (norm_path not in cls._dome_peak_cache or norm_path not in cls._dome_cdf_data_cache):
+                            cls._analyze_dome_peaks(norm_path, pixels)
+            except Exception:
+                pixels = None
 
         # 2. Fallback to Pillow
         if pixels is None:
@@ -1018,12 +1148,16 @@ class TextureManager:
                     inp.close()
                     if raw is not None:
                         raw = np.flipud(np.asarray(raw, dtype=np.uint8))
-                        if want_gray and nch == 1:
-                            arr = np.ascontiguousarray(raw.reshape(h, w), dtype=np.uint8)
+                        if want_gray and nch in (1, 2):
+                            arr = np.ascontiguousarray(raw[:, :, 0] if raw.ndim == 3 else raw.reshape(h, w), dtype=np.uint8)
                         else:
                             if nch == 1:
                                 arr = np.repeat(raw.reshape(h, w, 1), 4, axis=2)
                                 arr[:, :, 3] = 255
+                            elif nch == 2:
+                                l_ch = raw[:, :, 0]
+                                a_ch = raw[:, :, 1]
+                                arr = np.stack([l_ch, l_ch, l_ch, a_ch], axis=-1)
                             elif nch == 3:
                                 arr = np.dstack([raw, np.full((h, w, 1), 255, dtype=np.uint8)])
                             else:
@@ -1038,8 +1172,8 @@ class TextureManager:
             try:
                 from PIL import Image
                 with Image.open(norm_src) as im_raw:
-                    if want_gray and im_raw.mode == "L":
-                        im_l = im_raw.transpose(Image.FLIP_TOP_BOTTOM)
+                    if want_gray and im_raw.mode in ("L", "LA"):
+                        im_l = im_raw.convert("L").transpose(Image.FLIP_TOP_BOTTOM)
                         arr = np.ascontiguousarray(np.asarray(im_l, dtype=np.uint8), dtype=np.uint8)
                     else:
                         img = im_raw.convert("RGBA").transpose(Image.FLIP_TOP_BOTTOM)
@@ -1135,6 +1269,7 @@ class TextureManager:
                 max_dim = int(getattr(cls, "DDS_SIDECAR_MAX_DIM", 2048) or 0)
                 pixels = cls._decode_image_for_dds(norm_src, max_dim=max_dim, want_gray=want_gray)
                 if pixels is None:
+                    _LOGGER.warning("DDS sidecar decode failed (pixels is None) for %s (role=%s)", norm_src, role)
                     return None
 
                 sidecar_occupied_other = _is_matching_fresh_dds(sidecar_path) is False
@@ -1149,14 +1284,102 @@ class TextureManager:
                             os.makedirs(os.path.dirname(target_dds), exist_ok=True)
                         ok = bool(_native.dds_encode_to_file(target_dds, pixels, fmt_mode, bake_srgb, True))
                         if ok and os.path.isfile(target_dds):
+                            if target_dds == fallback_path:
+                                _LOGGER.warning(
+                                    "DDS sidecar redirected to fallback cache %s (source directory %s not writable)",
+                                    target_dds,
+                                    os.path.dirname(norm_src),
+                                )
                             return target_dds
+                        _LOGGER.debug("dds_encode_to_file returned False for %s -> %s", norm_src, target_dds)
                     except (PermissionError, OSError) as exc:
                         _LOGGER.debug("DDS write retry for %s: %s", target_dds, exc)
                         continue
                     except Exception as exc:
                         _LOGGER.warning("DDS encode failed for %s: %s", target_dds, exc)
                         continue
+            _LOGGER.warning("DDS sidecar encode failed for all targets of %s (role=%s)", norm_src, role)
             return None
+
+    @classmethod
+    def prewarm_sidecar_dds_async(
+        cls,
+        entries: Any,
+        exclude_dir: Optional[str] = None,
+    ) -> int:
+        """Asynchronously bakes missing sidecar .dds files for non-GL/custom-MDL source textures."""
+        if not entries or not bool(getattr(cls, "AUTO_GENERATE_DDS_SIDECARS", True)):
+            return 0
+        try:
+            from usd_composer.renderer import usd_composer_native as _native
+            if not hasattr(_native, "dds_probe_header") or not hasattr(_native, "dds_encode_to_file"):
+                return 0
+        except Exception:
+            return 0
+
+        excl_norm = os.path.normcase(os.path.normpath(os.path.abspath(exclude_dir))) if exclude_dir else ""
+        todo: List[Tuple[str, str, bool]] = []
+        with cls._dds_prewarm_lock:
+            for item in entries:
+                if isinstance(item, tuple):
+                    raw_p = str(item[0] or "")
+                    role = str(item[1] or "auto")
+                    is_srgb = bool(item[2]) if len(item) > 2 else False
+                else:
+                    raw_p = str(item or "")
+                    role = "auto"
+                    is_srgb = False
+                if not raw_p or not os.path.isfile(raw_p):
+                    continue
+                norm_p = os.path.normpath(os.path.abspath(raw_p))
+                ext = os.path.splitext(norm_p)[1].lower()
+                if ext in (".dds", ".exr", ".hdr", ".hdri", ".rat", ".tx", ".ptex", ".ies"):
+                    continue
+                if excl_norm:
+                    nc_p = os.path.normcase(norm_p)
+                    if nc_p == excl_norm or nc_p.startswith(excl_norm + os.sep):
+                        continue
+                if norm_p in cls._dds_prewarm_seen:
+                    continue
+                cls._dds_prewarm_seen.add(norm_p)
+                todo.append((norm_p, role, is_srgb))
+
+        if not todo:
+            return 0
+
+        def _prewarm_one(spec: Tuple[str, str, bool]) -> None:
+            p_cur, r_cur, s_cur = spec
+            try:
+                eff_r = r_cur
+                if eff_r == "auto":
+                    _, _, nch, is_f = cls.probe_image_info(p_cur)
+                    if is_f:
+                        return
+                    eff_r = "scalar" if nch == 1 else "color"
+                cls.resolve_or_bake_sidecar_dds(p_cur, role=eff_r, is_srgb=s_cur)
+            except Exception as _exc:
+                _LOGGER.debug("Background DDS prewarm skipped for %s: %s", p_cur, _exc)
+
+        fut = _TEX_DECODE_POOL.submit(lambda batch=todo: [_prewarm_one(it) for it in batch])
+        with cls._dds_prewarm_lock:
+            cls._dds_prewarm_futures.add(fut)
+
+        def _cleanup_fut(done_f: Any) -> None:
+            with cls._dds_prewarm_lock:
+                cls._dds_prewarm_futures.discard(done_f)
+
+        fut.add_done_callback(_cleanup_fut)
+        return len(todo)
+
+    @classmethod
+    def wait_pending_dds_sidecars(cls, timeout: Optional[float] = 15.0) -> None:
+        """Waits for queued background sidecar DDS prewarm tasks (primarily for tests/export)."""
+        with cls._dds_prewarm_lock:
+            futs = list(cls._dds_prewarm_futures)
+        if not futs:
+            return
+        from concurrent.futures import wait as _cf_wait
+        _cf_wait(futs, timeout=timeout)
 
     @classmethod
     def _query_bc_support(cls, ctx_id: int) -> Tuple[bool, bool]:
@@ -1210,13 +1433,17 @@ class TextureManager:
                     if raw is not None and w > 0 and h > 0:
                         dt = np.float32 if is_float_img else np.uint8
                         raw = np.flipud(np.asarray(raw, dtype=dt))
-                        if want_r8 and not is_float_img and nch == 1:
-                            arr = raw.reshape(h, w)
+                        if want_r8 and not is_float_img and nch in (1, 2):
+                            arr = raw[:, :, 0] if raw.ndim == 3 else raw.reshape(h, w)
                         else:
                             alpha_val = np.float32(1.0) if is_float_img else np.uint8(255)
                             if nch == 1:
                                 arr = np.repeat(raw.reshape(h, w, 1), 4, axis=2)
                                 arr[:, :, 3] = alpha_val
+                            elif nch == 2:
+                                l_ch = raw[:, :, 0]
+                                a_ch = raw[:, :, 1]
+                                arr = np.stack([l_ch, l_ch, l_ch, a_ch], axis=-1)
                             elif nch == 3:
                                 arr = np.dstack([raw, np.full((h, w, 1), alpha_val, dtype=dt)])
                             else:
@@ -1397,13 +1624,46 @@ class TextureManager:
         if any_float:
             use_r8 = False
         max_seen = 64
+        clamped_wh: List[Tuple[int, int]] = []
         for w_p, h_p, _, _ in probed:
-            max_seen = max(max_seen, min(eff_max_dim, max(int(w_p), int(h_p))))
+            wi = max(4, int(w_p))
+            hi = max(4, int(h_p))
+            max_seen = max(max_seen, min(eff_max_dim, max(wi, hi)))
+            if max(wi, hi) > eff_max_dim:
+                if wi >= hi:
+                    cw = eff_max_dim
+                    ch = max(4, int(round(hi * (eff_max_dim / float(wi)))))
+                else:
+                    ch = eff_max_dim
+                    cw = max(4, int(round(wi * (eff_max_dim / float(hi)))))
+            else:
+                cw, ch = wi, hi
+            if want_bc and not any_float:
+                cw = max(4, (cw // 4) * 4)
+                ch = max(4, (ch // 4) * 4)
+            clamped_wh.append((cw, ch))
         if any_float and len(clean_paths) > 8 and max_dim is None:
             eff_max_dim = min(eff_max_dim, 2048)
         target_dim = max(64, min(int(eff_max_dim), int(max_seen)))
         if want_bc and (not any_float) and target_dim >= 64:
             target_dim = max(64, (target_dim // 4) * 4)
+
+        target_w, target_h = target_dim, target_dim
+        if clamped_wh:
+            cw0, ch0 = clamped_wh[0]
+            if cw0 >= 64 and ch0 >= 64 and (cw0 != ch0) and all(c == (cw0, ch0) for c in clamped_wh):
+                target_w, target_h = cw0, ch0
+            elif cw0 >= 64 and ch0 >= 64 and (cw0 != ch0):
+                same_ratio = all(
+                    abs(c[0] * ch0 - c[1] * cw0) <= max(cw0, ch0) * 2 for c in clamped_wh
+                )
+                if same_ratio:
+                    max_cw = max(c[0] for c in clamped_wh)
+                    max_ch = max(c[1] for c in clamped_wh)
+                    if want_bc and not any_float:
+                        max_cw = max(64, (max_cw // 4) * 4)
+                        max_ch = max(64, (max_ch // 4) * 4)
+                    target_w, target_h = max_cw, max_ch
 
         has_rgtc, has_bptc = cls._query_bc_support(ctx_id)
         bc_min_dim = 64 if (force_compressed or eff_role in ("normal", "scalar")) else 64
@@ -1412,7 +1672,11 @@ class TextureManager:
             or ((eff_role == "scalar" or use_r8) and has_rgtc)
             or (eff_role == "color" and not use_r8 and has_bptc)
         )
-        use_bc_upload = bool(want_bc and (not any_float) and can_bc_role and target_dim >= bc_min_dim and (target_dim % 4 == 0))
+        use_bc_upload = bool(
+            want_bc and (not any_float) and can_bc_role
+            and target_w >= bc_min_dim and target_h >= bc_min_dim
+            and (target_w % 4 == 0) and (target_h % 4 == 0)
+        )
 
         def _drain_gl_errors() -> int:
             last_err = GL.GL_NO_ERROR
@@ -1435,7 +1699,7 @@ class TextureManager:
                 bpp = 8.0
             else:
                 bpp = 4.0
-            return int(float(target_dim * target_dim * len(clean_paths)) * bpp * 1.34)
+            return int(float(target_w * target_h * len(clean_paths)) * bpp * 1.34)
 
         # Fast-path: Native BC4/BC5/BC7 sidecar .dds -> glTexStorage3D + glCompressedTexSubImage3D (0 CPU recompression, 0 glGenerateMipmap)
         if use_bc_upload:
@@ -1449,15 +1713,17 @@ class TextureManager:
                 bc_fmt = 0x8E8C  # GL_COMPRESSED_RGBA_BPTC_UNORM (BC7)
                 dds_role = "color"
 
+            read_cap = int(max(target_w, target_h))
+
             def _load_or_encode_dds_mips_one(p_cur: str) -> Tuple[Optional[List[Tuple[int, int, bytes]]], bool]:
                 try:
                     from usd_composer.renderer import usd_composer_native as _native
                     dds_p = cls.resolve_or_bake_sidecar_dds(p_cur, role=dds_role, is_srgb=is_srgb)
                     if dds_p:
-                        res = _native.dds_read_mip_payloads(dds_p, int(target_dim))
+                        res = _native.dds_read_mip_payloads(dds_p, read_cap)
                         if res and res.get("valid"):
                             mips = res.get("mips") or []
-                            if mips and int(mips[0][0]) == int(target_dim) and int(mips[0][1]) == int(target_dim):
+                            if mips and int(mips[0][0]) == int(target_w) and int(mips[0][1]) == int(target_h):
                                 return (mips, False)
 
                     if not hasattr(_native, "dds_encode_rgba_mips_to_bytes"):
@@ -1469,13 +1735,13 @@ class TextureManager:
                     if use_r8:
                         if arr_cur.ndim == 3:
                             arr_cur = arr_cur[:, :, 0]
-                        out_arr = cls._resize_gray_lanczos(arr_cur, int(target_dim), int(target_dim))
+                        out_arr = cls._resize_gray_lanczos(arr_cur, int(target_w), int(target_h))
                         out_arr = np.ascontiguousarray(out_arr, dtype=np.uint8)
                     else:
                         if arr_cur.ndim == 2:
                             arr_cur = np.repeat(arr_cur[:, :, None], 4, axis=2)
                             arr_cur[:, :, 3] = 255
-                        out_arr = cls._resize_rgba_lanczos(arr_cur, int(target_dim), int(target_dim))
+                        out_arr = cls._resize_rgba_lanczos(arr_cur, int(target_w), int(target_h))
                         out_arr = np.ascontiguousarray(out_arr, dtype=np.uint8)
                     del arr_cur
 
@@ -1486,7 +1752,7 @@ class TextureManager:
                         is_srgb=bool(is_srgb and dds_role == "color"),
                     )
                     del out_arr
-                    if enc_mips and int(enc_mips[0][0]) == int(target_dim) and int(enc_mips[0][1]) == int(target_dim):
+                    if enc_mips and int(enc_mips[0][0]) == int(target_w) and int(enc_mips[0][1]) == int(target_h):
                         return (enc_mips, True)
                     return (None, False)
                 except Exception:
@@ -1525,8 +1791,8 @@ class TextureManager:
                             GL.GL_TEXTURE_2D_ARRAY,
                             int(mip_levels),
                             int(bc_fmt),
-                            int(target_dim),
-                            int(target_dim),
+                            int(target_w),
+                            int(target_h),
                             int(len(clean_paths)),
                         )
                         for mip_idx in range(mip_levels):
@@ -1552,7 +1818,9 @@ class TextureManager:
                             cls._array_vram_bytes[key] = est_b
                             cls.last_array_upload_stats = {
                                 "layers": int(len(clean_paths)),
-                                "dim": int(target_dim),
+                                "dim": int(max(target_w, target_h)),
+                                "width": int(target_w),
+                                "height": int(target_h),
                                 "mip_levels": int(mip_levels),
                                 "internal_format": int(bc_fmt),
                                 "is_compressed": True,
@@ -1573,12 +1841,21 @@ class TextureManager:
 
         def _decode_and_resize_one(p_cur: str) -> np.ndarray:
             arr_cur, _, _ = cls._decode_layer_worker(p_cur, use_r8)
-            out_arr = cls._resize_with_disk_cache(p_cur, arr_cur, target_dim, use_r8, any_float)
-            del arr_cur
             if use_r8:
-                if out_arr.ndim == 3:
-                    out_arr = out_arr[:, :, 0]
+                src_2d = arr_cur if arr_cur.ndim == 2 else arr_cur[:, :, 0]
+                out_arr = cls._resize_gray_lanczos(src_2d, int(target_w), int(target_h))
+                del arr_cur
                 return np.ascontiguousarray(out_arr, dtype=np.uint8)
+            if arr_cur.ndim == 2:
+                rgba = np.repeat(arr_cur[:, :, None], 4, axis=2)
+                rgba[:, :, 3] = 255
+                arr_rgba = rgba.astype(np.float32) / 255.0 if any_float else rgba
+            elif any_float and arr_cur.dtype == np.uint8:
+                arr_rgba = arr_cur.astype(np.float32) / 255.0
+            else:
+                arr_rgba = arr_cur
+            out_arr = cls._resize_rgba_lanczos(arr_rgba, int(target_w), int(target_h))
+            del arr_cur
             return np.ascontiguousarray(out_arr, dtype=stack_dtype)
 
         if len(clean_paths) > 1:
@@ -1637,7 +1914,7 @@ class TextureManager:
                     GL.glBufferData(GL.GL_PIXEL_UNPACK_BUFFER, int(stacked.nbytes), stacked, GL.GL_STREAM_DRAW)
                     GL.glTexImage3D(
                         GL.GL_TEXTURE_2D_ARRAY, 0, internal_fmt,
-                        target_dim, target_dim, len(resized), 0,
+                        target_w, target_h, len(resized), 0,
                         src_fmt, src_type, ctypes.c_void_p(0),
                     )
                     GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, 0)
@@ -1662,7 +1939,7 @@ class TextureManager:
                 try:
                     GL.glTexImage3D(
                         GL.GL_TEXTURE_2D_ARRAY, 0, internal_fmt,
-                        target_dim, target_dim, len(resized), 0,
+                        target_w, target_h, len(resized), 0,
                         src_fmt, src_type, stacked,
                     )
                     gl_err = _drain_gl_errors()
@@ -1673,7 +1950,7 @@ class TextureManager:
                     chosen_fmt = fb_fmt
                     GL.glTexImage3D(
                         GL.GL_TEXTURE_2D_ARRAY, 0, fb_fmt,
-                        target_dim, target_dim, len(resized), 0,
+                        target_w, target_h, len(resized), 0,
                         src_fmt, src_type, stacked,
                     )
                     gl_err_fb = _drain_gl_errors()
@@ -1698,7 +1975,9 @@ class TextureManager:
             cls._array_vram_bytes[key] = est_b
             cls.last_array_upload_stats = {
                 "layers": int(len(resized)),
-                "dim": int(target_dim),
+                "dim": int(max(target_w, target_h)),
+                "width": int(target_w),
+                "height": int(target_h),
                 "internal_format": int(chosen_fmt),
                 "is_compressed": bool(chosen_fmt in (0x8DBB, 0x8DBD, 0x8E8C)),
                 "is_bc4": bool(chosen_fmt == 0x8DBB),
@@ -2069,18 +2348,16 @@ class TextureManager:
         return coeffs
 
     @classmethod
-    def get_dome_ibl_bundle(
+    def peek_dome_ibl_bundle(
         cls,
         file_path: Optional[str],
         colorspace: str = "Linear Rec.709",
         subtract_sun: bool = True,
         dome_format: int = 0,
     ) -> Optional[Dict[str, object]]:
-        """Builds/caches DomeLight IBL bundle: SEAMLESS GGX prefiltered cubemap, L2 SH coeffs, BRDF LUT, & optional virtual sun."""
-        brdf_lut = cls.get_brdf_lut(128)
-        if not file_path or not os.path.exists(file_path):
+        """Returns cached DomeLight IBL bundle for current GL context without disk/CPU work."""
+        if not file_path:
             return None
-
         fmt = int(dome_format)
         norm_path = os.path.normpath(os.path.abspath(file_path))
         cs_key = (colorspace or "Linear Rec.709").lower()
@@ -2090,38 +2367,59 @@ class TextureManager:
         if cached is not None:
             try:
                 if GL.glIsTexture(int(cached.get("prefilter_cubemap", 0))):
-                    cached["brdf_lut"] = brdf_lut
+                    cached["brdf_lut"] = cls.get_brdf_lut(128)
                     return cached
             except Exception as _exc:
-                _LOGGER.debug("glIsTexture check failed for Dome IBL bundle: %s", _exc)
+                _LOGGER.debug("glIsTexture check failed for peek_dome_ibl_bundle: %s", _exc)
             cls._dome_ibl_cache.pop(key, None)
+        return None
 
-        rgb = None
-        try:
-            import OpenImageIO as oiio
-            inp = oiio.ImageInput.open(norm_path)
-            if inp:
-                spec = inp.spec()
-                w, h, nch = int(spec.width), int(spec.height), int(spec.nchannels)
-                raw = inp.read_image("float")
-                inp.close()
-                if raw is not None and w > 0 and h > 0:
-                    raw = np.flipud(np.asarray(raw, dtype=np.float32))
-                    if nch == 1:
-                        rgb = np.repeat(raw.reshape(h, w, 1), 3, axis=2)
-                    else:
-                        rgb = raw[:, :, :3]
-        except Exception:
-            rgb = None
+    @classmethod
+    def is_dome_cached(
+        cls,
+        ctx_id: Optional[int],
+        file_path: Optional[str],
+        colorspace: str = "Linear Rec.709",
+        subtract_sun: bool = True,
+        dome_format: int = 0,
+        need_cube: bool = True,
+    ) -> bool:
+        if not ctx_id or not file_path:
+            return False
+        norm_path = os.path.normpath(os.path.abspath(file_path))
+        fmt = int(dome_format)
+        cs_key = (colorspace or "Linear Rec.709").lower()
+        cache_k = norm_path if fmt == 0 else (norm_path, fmt)
+        tex_ok = (ctx_id, norm_path) in cls._cache
+        cdf_ok = (ctx_id, cache_k) in cls._dome_cdf_gl_cache
+        if not (tex_ok and cdf_ok):
+            return False
+        if need_cube:
+            return (ctx_id, norm_path, cs_key, bool(subtract_sun), fmt) in cls._dome_ibl_cache
+        return True
 
-        if rgb is None:
-            try:
-                from PIL import Image
-                img = Image.open(norm_path).convert("RGB").transpose(Image.FLIP_TOP_BOTTOM)
-                rgb = np.asarray(img, dtype=np.float32) / 255.0
-            except Exception as e:
-                print(f"[TextureManager IBL Load Error] '{file_path}': {e}")
-                return None
+    @classmethod
+    def _prepare_dome_ibl_cpu(
+        cls,
+        file_path: Optional[str],
+        colorspace: str = "Linear Rec.709",
+        subtract_sun: bool = True,
+        dome_format: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        """Pure-CPU OIIO decode, 2D CDF, peaks, virtual sun removal, and L2 SH calculation (safe on worker threads)."""
+        if not file_path or not os.path.exists(file_path):
+            return None
+        fmt = int(dome_format)
+        norm_path = os.path.normpath(os.path.abspath(file_path))
+        cs_key = (colorspace or "Linear Rec.709").lower()
+        raw_hdr = cls._load_hdr_float_raw(norm_path)
+        if raw_hdr is None:
+            return None
+        rgb = np.ascontiguousarray(raw_hdr[:, :, :3], dtype=np.float32)
+
+        cache_k = norm_path if fmt == 0 else (norm_path, fmt)
+        if cache_k not in cls._dome_cdf_data_cache or cache_k not in cls._dome_peak_cache:
+            cls._analyze_dome_peaks(norm_path, rgb, dome_format=fmt)
 
         lin_rgb = cls._convert_dome_pixels_to_linear_rec709(rgb, colorspace)
         h, w = lin_rgb.shape[:2]
@@ -2151,7 +2449,7 @@ class TextureManager:
                 px_dir = (float(dx_c[iy, ix]), float(dy_c[iy, ix]), float(dz_c[iy, ix]))
                 dot_sub = dx_c * px_dir[0] + dy_c * px_dir[1] + dz_c * px_dir[2]
                 cone_sub = dot_sub > 0.965
-                cone_frac = float(w_irrad[cone_sub].sum()) / total_irrad
+                cone_frac = float(w_irrad[cone_sub].sum()) / total_w_safe if (total_w_safe := total_irrad) > 0 else 0.0
                 if cone_frac >= 0.12:
                     ring_mask = (dot_sub > 0.85) & (dot_sub <= 0.965)
                     floor_rgb = (
@@ -2170,23 +2468,100 @@ class TextureManager:
                             min(float(sun_irrad_rgb[2]) / e_lum, 4.0),
                         )
                         virtual_sun = (px_dir, sun_col, sun_intens)
-                        # Remove sun excess smoothly from full-res equirectangular image and downsample buffer so IBL + virtual_sun = 1.0x HDRI
-                        v_f = (np.arange(h, dtype=np.float32) + 0.5) / float(h)
-                        u_f = (np.arange(w, dtype=np.float32) + 0.5) / float(w)
-                        th_f = (v_f - 0.5) * np.pi
-                        ph_f = (u_f - 0.5) * 2.0 * np.pi
-                        ct_f = np.maximum(np.cos(th_f), 1e-4)[:, None]
-                        dot_f = (
-                            (-ct_f * np.sin(ph_f)[None, :]) * px_dir[0]
-                            + np.sin(th_f)[:, None] * px_dir[1]
-                            + (ct_f * np.cos(ph_f)[None, :]) * px_dir[2]
-                        )
-                        blend_f = np.clip((dot_f - 0.955) / (0.975 - 0.955), 0.0, 1.0)[:, :, None]
-                        lin_rgb = lin_rgb * (1.0 - blend_f) + np.minimum(lin_rgb, floor_rgb[None, None, :]) * blend_f
-                        sub = sub * (1.0 - np.clip((dot_sub - 0.955) / 0.02, 0.0, 1.0)[:, :, None]) + np.minimum(sub, floor_rgb[None, None, :]) * np.clip((dot_sub - 0.955) / 0.02, 0.0, 1.0)[:, :, None]
+                        # Row-band sliced sun excess removal (~10x faster and 10x less RAM than full-frame trig)
+                        lat_center = float(np.arcsin(max(-1.0, min(1.0, px_dir[1]))))
+                        y0 = max(0, int(np.floor(((lat_center - 0.34) / np.pi + 0.5) * h)))
+                        y1 = min(h, int(np.ceil(((lat_center + 0.34) / np.pi + 0.5) * h)) + 1)
+                        lin_rgb = lin_rgb.copy()
+                        if y1 > y0:
+                            v_band = (np.arange(y0, y1, dtype=np.float32) + 0.5) / float(h)
+                            u_band = (np.arange(w, dtype=np.float32) + 0.5) / float(w)
+                            th_band = (v_band - 0.5) * np.pi
+                            ph_band = (u_band - 0.5) * 2.0 * np.pi
+                            ct_band = np.maximum(np.cos(th_band), 1e-4)[:, None]
+                            dot_band = (
+                                (-ct_band * np.sin(ph_band)[None, :]) * px_dir[0]
+                                + np.sin(th_band)[:, None] * px_dir[1]
+                                + (ct_band * np.cos(ph_band)[None, :]) * px_dir[2]
+                            )
+                            blend_band = np.clip((dot_band - 0.955) / 0.02, 0.0, 1.0)[:, :, None]
+                            band_slice = lin_rgb[y0:y1]
+                            lin_rgb[y0:y1] = band_slice * (1.0 - blend_band) + np.minimum(band_slice, floor_rgb[None, None, :]) * blend_band
+                        b_sub = np.clip((dot_sub - 0.955) / 0.02, 0.0, 1.0)[:, :, None]
+                        sub = sub * (1.0 - b_sub) + np.minimum(sub, floor_rgb[None, None, :]) * b_sub
 
         sh_coeffs = cls._compute_l2_sh_irradiance(sub)
+        return {
+            "norm_path": norm_path,
+            "cs_key": cs_key,
+            "subtract_sun": bool(subtract_sun),
+            "dome_format": fmt,
+            "raw_hdr": raw_hdr,
+            "lin_rgb": lin_rgb,
+            "sh_coeffs": sh_coeffs,
+            "virtual_sun": virtual_sun,
+            "width": w,
+            "height": h,
+        }
 
+    @classmethod
+    def _upload_dome_ibl_payload(
+        cls,
+        payload: Dict[str, Any],
+        upload_lookdev_cube: bool = True,
+    ) -> Optional[Dict[str, object]]:
+        """Uploads decoded CPU HDR/CDF/IBL data under an active GL context."""
+        ctx_id = _current_gl_ctx_id()
+        if not ctx_id:
+            return None
+        norm_path = str(payload["norm_path"])
+        cs_key = str(payload["cs_key"])
+        subtract_sun = bool(payload["subtract_sun"])
+        fmt = int(payload["dome_format"])
+        raw_hdr = payload["raw_hdr"]
+        lin_rgb = payload["lin_rgb"]
+        sh_coeffs = payload["sh_coeffs"]
+        virtual_sun = payload["virtual_sun"]
+        w, h = int(payload["width"]), int(payload["height"])
+
+        # Upload 2D HDR texture (shared by LookDev Sky & OptiX dome_tex_id) if not already uploaded
+        ctx_key = (ctx_id, norm_path)
+        need_2d = True
+        if ctx_key in cls._cache:
+            try:
+                if GL.glIsTexture(cls._cache[ctx_key]):
+                    need_2d = False
+            except Exception:
+                pass
+        if need_2d:
+            try:
+                rh, rw, rch = raw_hdr.shape[:3]
+                rgba_2d = raw_hdr[:, :, :4] if rch >= 4 else np.dstack([raw_hdr[:, :, :3], np.ones((rh, rw, 1), dtype=np.float32)])
+                tex_id = int(GL.glGenTextures(1))
+                GL.glBindTexture(GL.GL_TEXTURE_2D, tex_id)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_REPEAT)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+                GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA16F, rw, rh, 0, GL.GL_RGBA, GL.GL_FLOAT, np.ascontiguousarray(rgba_2d, dtype=np.float32))
+                try:
+                    GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+                except Exception:
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+                GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+                cls._cache[ctx_key] = tex_id
+                cls._cache_meta[ctx_key] = {"is_bc5": False, "is_bc4": False, "dxgi_format": 0}
+            except Exception as _exc:
+                _LOGGER.debug("2D HDR GL upload skipped: %s", _exc)
+
+        # Upload 2D Importance CDF GL texture
+        cls._upload_dome_cdf_gl(norm_path, fmt, ctx_id)
+
+        if not upload_lookdev_cube:
+            return None
+
+        key = (ctx_id, norm_path, cs_key, subtract_sun, fmt)
+        brdf_lut = cls.get_brdf_lut(128)
         GL.glEnable(GL.GL_TEXTURE_CUBE_MAP_SEAMLESS)
         p_eq = cls._get_ibl_compute_prog("eq_to_cube", cls._IBL_EQUIRECT_TO_CUBE_CS)
         p_pre = cls._get_ibl_compute_prog("prefilter", cls._IBL_PREFILTER_CS)
@@ -2276,7 +2651,7 @@ class TextureManager:
             cls._dome_ibl_cache[key] = bundle
             return bundle
         except Exception as e:
-            _LOGGER.warning("IBL bake error for '%s': %s", file_path, e)
+            _LOGGER.warning("IBL bake error for '%s': %s", norm_path, e)
             for tid in (eq_tex, env_cube, pre_cube):
                 if tid:
                     try:
@@ -2284,3 +2659,31 @@ class TextureManager:
                     except Exception as _exc:
                         _LOGGER.debug("IBL failure cleanup glDeleteTextures failed: %s", _exc)
             return None
+
+    @classmethod
+    def get_dome_ibl_bundle(
+        cls,
+        file_path: Optional[str],
+        colorspace: str = "Linear Rec.709",
+        subtract_sun: bool = True,
+        dome_format: int = 0,
+    ) -> Optional[Dict[str, object]]:
+        """Builds/caches DomeLight IBL bundle: SEAMLESS GGX prefiltered cubemap, L2 SH coeffs, BRDF LUT, & optional virtual sun."""
+        cls.get_brdf_lut(128)
+        cached = cls.peek_dome_ibl_bundle(
+            file_path,
+            colorspace=colorspace,
+            subtract_sun=subtract_sun,
+            dome_format=dome_format,
+        )
+        if cached is not None:
+            return cached
+        payload = cls._prepare_dome_ibl_cpu(
+            file_path,
+            colorspace=colorspace,
+            subtract_sun=subtract_sun,
+            dome_format=dome_format,
+        )
+        if payload is None:
+            return None
+        return cls._upload_dome_ibl_payload(payload, upload_lookdev_cube=True)

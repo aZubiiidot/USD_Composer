@@ -735,7 +735,9 @@ NB_MODULE(usd_composer_native, m) {
             return nb::ndarray<nb::numpy, float, nb::shape<-1, -1, 4>>(
                 buf, {static_cast<size_t>(height), static_cast<size_t>(width), 4u}, owner
             );
-        }, nb::arg("width"), nb::arg("height"));
+        }, nb::arg("width"), nb::arg("height"))
+        .def("free_restir_buffers", &uc_optix::OptixSceneManager::free_restir_buffers)
+        .def("release_oidn_buffers", &uc_optix::OptixSceneManager::release_oidn_buffers);
 #endif
 
 #ifdef UC_HAS_MDL

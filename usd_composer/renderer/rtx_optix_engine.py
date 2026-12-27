@@ -72,8 +72,11 @@ def estimate_rtx_vram_requirement(
     purposes: Optional[set] = None,
     force_guard: bool = False,
     optix_engine: Optional[Any] = None,
+    viewport_size: Optional[Tuple[int, int]] = None,
+    enable_restir: Optional[bool] = None,
+    denoiser_mode: str = "auto",
 ) -> Dict[str, Any]:
-    """Estimates full-res OptiX GAS + BCn mipmapped CUDA texture VRAM need vs effective free VRAM."""
+    """Estimates full-res OptiX GAS + BCn mipmapped CUDA texture + screen AOV/OIDN VRAM need vs effective free VRAM."""
     free_b, total_b = get_cuda_mem_info()
     if batches is None:
         batches = getattr(gl_renderer, "batches", ()) or ()
@@ -116,26 +119,75 @@ def estimate_rtx_vram_requirement(
                 seen_gk.add(gk)
                 unique_orig_tris += len(verts) // 3
 
+    if viewport_size is not None and len(viewport_size) >= 2:
+        vp_w = max(8, int(viewport_size[0]))
+        vp_h = max(8, int(viewport_size[1]))
+    else:
+        last_vp = getattr(gl_renderer, "_last_vp_size", None)
+        if last_vp is not None and len(last_vp) >= 2:
+            vp_w = max(8, int(last_vp[0]))
+            vp_h = max(8, int(last_vp[1]))
+        else:
+            vp_w, vp_h = 1920, 1080
+
+    if enable_restir is None:
+        restir_on = bool(getattr(gl_renderer, "_last_enable_restir", True))
+    else:
+        restir_on = bool(enable_restir)
+    if denoiser_mode == "auto":
+        d_mode = str(getattr(gl_renderer, "_last_denoiser_mode", "auto") or "auto").strip().lower()
+    else:
+        d_mode = str(denoiser_mode or "auto").strip().lower()
+    px_count = int(vp_w) * int(vp_h)
+    # Exact Phase-2 per-pixel VRAM budget:
+    # Linear AOVs (color16 + gbuf16 + alb16 + mot8 + prev_nd8 = 64 B)
+    # + SVGF (hist8*2 + ping8*2 + mom8*2 + out8 = 56 B)
+    # + GL PT FBOs (accum16 + gbuf16 + alb16 + denoise8 = 56 B)
+    # + ReSTIR (di48*3 + gi48*3 + surf64 + demod8 + spec8 = 368 B if enabled)
+    per_px_bytes = 64 + 56 + 56 + (368 if restir_on else 0)
+    aov_bytes = px_count * per_px_bytes
+
     unique_tex_count = _count_unique_scene_textures(batches, purposes)
     tri_bytes = int(unique_orig_tris) * 280
     tex_cap_est = 512 if unique_tex_count > 600 else (1024 if unique_tex_count > 200 else 2048)
     # BC4=0.5 B/px, BC5/BC7=1.0 B/px; with full mip chain (~1.34x) conservative ~1.34 B/px
     tex_bytes = int(float(unique_tex_count) * float(tex_cap_est) * float(tex_cap_est) * 1.34)
-    aov_bytes = 256 * 1024 * 1024
     est_bytes = tri_bytes + tex_bytes + aov_bytes
+
+    recommended_rtx_scale_cap = 1.0
+    if effective_free_b > 0:
+        headroom = int(effective_free_b) - int(est_bytes)
+        if est_bytes > int(float(effective_free_b) * 0.85) or headroom < 700 * 1024 * 1024:
+            for cand_scale in (0.75, 0.5):
+                scaled_aov = int(float(aov_bytes) * (cand_scale * cand_scale))
+                scaled_est = tri_bytes + tex_bytes + scaled_aov
+                if scaled_est <= int(float(effective_free_b) * 0.78) and (effective_free_b - scaled_est) >= 700 * 1024 * 1024:
+                    recommended_rtx_scale_cap = float(cand_scale)
+                    est_bytes = scaled_est
+                    break
+            else:
+                recommended_rtx_scale_cap = 0.5
+                est_bytes = tri_bytes + tex_bytes + int(float(aov_bytes) * 0.25)
+
+    eff_px = int(round(float(px_count) * (recommended_rtx_scale_cap * recommended_rtx_scale_cap)))
+    oidn_est_bytes = (eff_px * 340 + 700 * 1024 * 1024) if d_mode in ("auto", "oidn") else 0
+    oidn_cuda_safe = bool(
+        effective_free_b == 0
+        or (effective_free_b - est_bytes) >= (oidn_est_bytes + 450 * 1024 * 1024)
+    )
 
     over_tri_limit = unique_orig_tris > 25_000_000
     over_vram_limit = bool(effective_free_b > 0 and est_bytes > int(float(effective_free_b) * 0.75))
-    guard = bool(force_guard or over_tri_limit or over_vram_limit)
+    guard = bool(force_guard or over_tri_limit or over_vram_limit or (recommended_rtx_scale_cap < 1.0))
 
     reasons = []
     if force_guard:
         reasons.append("forced")
     if over_tri_limit:
         reasons.append(f"{unique_orig_tris / 1_000_000.0:.1f}M unique tris > 25M limit")
-    if over_vram_limit:
+    if over_vram_limit or recommended_rtx_scale_cap < 1.0:
         reasons.append(
-            f"est {est_bytes / (1024.0 ** 3):.2f} GB > 75% of {effective_free_b / (1024.0 ** 3):.2f} GB effective free VRAM"
+            f"est {est_bytes / (1024.0 ** 3):.2f} GB ({vp_w}x{vp_h}, scale={recommended_rtx_scale_cap:.2f}x) vs {effective_free_b / (1024.0 ** 3):.2f} GB effective free VRAM"
         )
 
     if guard:
@@ -149,7 +201,8 @@ def estimate_rtx_vram_requirement(
 
     if effective_free_b > 0 and unique_tex_count > 200:
         lod_tris_est = int(dstats.get("lod_total_tris", 0) or unique_orig_tris) if guard else unique_orig_tris
-        avail_tex = max(0, int(effective_free_b) - int(lod_tris_est) * 200 - int(aov_bytes))
+        eff_aov_scaled = int(float(aov_bytes) * (recommended_rtx_scale_cap * recommended_rtx_scale_cap))
+        avail_tex = max(0, int(effective_free_b) - int(lod_tris_est) * 200 - eff_aov_scaled)
         while tex_cap > 256 and int(float(unique_tex_count) * float(tex_cap) * float(tex_cap) * 1.34) > int(avail_tex * 0.75):
             tex_cap //= 2
         if int(unique_tex_count) > 2500 and effective_free_b < 5_500_000_000:
@@ -163,6 +216,10 @@ def estimate_rtx_vram_requirement(
         "effective_free_bytes": int(effective_free_b),
         "total_bytes": int(total_b),
         "est_bytes": int(est_bytes),
+        "aov_bytes": int(aov_bytes),
+        "oidn_est_bytes": int(oidn_est_bytes),
+        "recommended_rtx_scale_cap": float(recommended_rtx_scale_cap),
+        "oidn_cuda_safe": bool(oidn_cuda_safe),
         "unique_orig_tris": int(unique_orig_tris),
         "unique_tex_count": int(unique_tex_count),
         "tex_res_cap": int(tex_cap),
@@ -228,6 +285,8 @@ class OptixPathTracerEngine:
         self.vram_guard_free_bytes: int = 0
         self.vram_guard_total_bytes: int = 0
         self.vram_guard_est_bytes: int = 0
+        self.recommended_rtx_scale_cap: float = 1.0
+        self.oidn_cuda_safe: bool = True
         self.tex_res_cap: int = 4096
         self._prev_view_proj: Optional[np.ndarray] = None
         self._prev_eye_pos: Optional[Tuple[float, float, float]] = None
@@ -719,6 +778,100 @@ class OptixPathTracerEngine:
         use_dds_mdl = hasattr(self._scene_mgr, "set_mdl_texture_dds")
         extra_tiles = False
         keys = list(self._native_tile_keys)
+
+        def _probe_or_prepare_mdl_single(spec: Tuple[str, bool, bool]) -> Optional[Tuple[str, Any]]:
+            img_p, is_srgb, allow_dds = spec
+            if not img_p:
+                return None
+            ext = os.path.splitext(img_p)[1].lower()
+            if allow_dds and ext not in (".exr", ".hdr", ".pic") and os.path.exists(img_p):
+                dds_p = None
+                if ext != ".dds" and _NATIVE is not None and hasattr(_NATIVE, "dds_probe_header"):
+                    cand = TextureManager.get_sidecar_dds_path(img_p)
+                    allowed_dxgi = (98, 99) if is_srgb else (80, 83, 98, 99)
+                    if os.path.isfile(cand):
+                        try:
+                            hdr = _NATIVE.dds_probe_header(cand)
+                            if (
+                                hdr.get("valid")
+                                and int(hdr.get("dxgi_format", 0)) in allowed_dxgi
+                                and os.stat(cand).st_mtime >= os.stat(img_p).st_mtime - 1e-3
+                            ):
+                                dds_p = cand
+                        except Exception:
+                            dds_p = None
+                if dds_p is None:
+                    dds_p = TextureManager.resolve_or_bake_sidecar_dds(img_p, role="color", is_srgb=is_srgb)
+                if dds_p:
+                    return ("dds", dds_p)
+            rgba = self._decode_native_tile_uint8(img_p, is_scalar=False, max_dim=eff_dim)
+            if rgba is not None and rgba.ndim == 3 and rgba.shape[2] == 4:
+                return ("raw", rgba)
+            return None
+
+        # Pre-collect unique missing uvtile & single MDL textures and prepare DDS/pixels in parallel
+        uvtile_missing_keys: Dict[str, Tuple[str, str]] = {}
+        single_items: List[Tuple[int, str, bool]] = []
+        single_specs_map: Dict[Tuple[str, bool], Tuple[str, bool, bool]] = {}
+
+        for td in self._mdl_pending_textures:
+            t_idx = int(td["index"])
+            if int(td.get("shape", 0)) == 4:
+                continue
+            if td.get("is_uvtile"):
+                u_list = td.get("uvtile_u", [])
+                v_list = td.get("uvtile_v", [])
+                f_list = td.get("uvtile_files", [])
+                for u, v, fp in zip(u_list, v_list, f_list):
+                    if not fp or not (0 <= u < 10 and 0 <= v < 10):
+                        continue
+                    np_p = os.path.normpath(os.path.abspath(fp))
+                    if np_p in self._native_path_to_tile_idx:
+                        continue
+                    tkey = f"{np_p}::rgba8::clamp::d{eff_dim}"
+                    if tkey not in uvtile_missing_keys and not self._scene_mgr.has_native_tile(tkey):
+                        uvtile_missing_keys[tkey] = (np_p, tkey)
+            else:
+                img_p = str(td.get("image_file") or "")
+                if img_p:
+                    is_srgb = float(td.get("gamma", 1.0)) > 1.5
+                    single_items.append((t_idx, img_p, is_srgb))
+                    skey = (img_p, is_srgb)
+                    if skey not in single_specs_map:
+                        single_specs_map[skey] = (img_p, is_srgb, use_dds_mdl)
+
+        uv_payloads: Dict[str, Optional[Tuple[str, Any]]] = {}
+        if uvtile_missing_keys:
+            uv_list = list(uvtile_missing_keys.values())
+            if len(uv_list) > 1:
+                uv_res = list(
+                    _TEX_DECODE_POOL.map(
+                        lambda item: self._prepare_native_tile_payload(
+                            item[0], is_scalar=False, role="color", max_dim=eff_dim, use_dds=use_dds_tile
+                        ),
+                        uv_list,
+                    )
+                )
+            else:
+                uv_res = [
+                    self._prepare_native_tile_payload(
+                        uv_list[0][0], is_scalar=False, role="color", max_dim=eff_dim, use_dds=use_dds_tile
+                    )
+                ]
+            for (_, tkey), payload in zip(uv_list, uv_res):
+                uv_payloads[tkey] = payload
+
+        single_payloads: Dict[Tuple[str, bool], Optional[Tuple[str, Any]]] = {}
+        if single_specs_map:
+            s_keys = list(single_specs_map.keys())
+            s_vals = [single_specs_map[k] for k in s_keys]
+            if len(s_vals) > 1:
+                s_res = list(_TEX_DECODE_POOL.map(_probe_or_prepare_mdl_single, s_vals))
+            else:
+                s_res = [_probe_or_prepare_mdl_single(s_vals[0])]
+            for k, payload in zip(s_keys, s_res):
+                single_payloads[k] = payload
+
         for td in self._mdl_pending_textures:
             t_idx = int(td["index"])
             if int(td.get("shape", 0)) == 4:
@@ -737,9 +890,7 @@ class OptixPathTracerEngine:
                     if slot_i is None:
                         tkey = f"{np_p}::rgba8::clamp::d{eff_dim}"
                         if not self._scene_mgr.has_native_tile(tkey):
-                            payload = self._prepare_native_tile_payload(
-                                np_p, is_scalar=False, role="color", max_dim=eff_dim, use_dds=use_dds_tile
-                            )
+                            payload = uv_payloads.get(tkey)
                             if payload is None:
                                 continue
                             self._upload_tile_payload_with_fallback(tkey, np_p, False, True, eff_dim, payload)
@@ -753,33 +904,18 @@ class OptixPathTracerEngine:
                 img_p = str(td.get("image_file") or "")
                 if img_p:
                     is_srgb = float(td.get("gamma", 1.0)) > 1.5
+                    payload = single_payloads.get((img_p, is_srgb))
                     uploaded_dds = False
-                    ext = os.path.splitext(img_p)[1].lower()
-                    if use_dds_mdl and ext not in (".exr", ".hdr", ".pic") and os.path.exists(img_p):
-                        dds_p = None
-                        if not is_srgb and ext != ".dds" and _NATIVE is not None and hasattr(_NATIVE, "dds_probe_header"):
-                            cand = TextureManager.get_sidecar_dds_path(img_p)
-                            if os.path.isfile(cand):
-                                try:
-                                    hdr = _NATIVE.dds_probe_header(cand)
-                                    if (
-                                        hdr.get("valid")
-                                        and int(hdr.get("dxgi_format", 0)) in (80, 83, 98, 99)
-                                        and os.stat(cand).st_mtime >= os.stat(img_p).st_mtime - 1e-3
-                                    ):
-                                        dds_p = cand
-                                except Exception:
-                                    dds_p = None
-                        if dds_p is None:
-                            dds_p = TextureManager.resolve_or_bake_sidecar_dds(img_p, role="color", is_srgb=is_srgb)
-                        if dds_p:
-                            try:
-                                self._scene_mgr.set_mdl_texture_dds(t_idx, dds_p, eff_dim, is_srgb)
-                                uploaded_dds = True
-                            except Exception:
-                                uploaded_dds = False
+                    if payload is not None and payload[0] == "dds" and use_dds_mdl:
+                        try:
+                            self._scene_mgr.set_mdl_texture_dds(t_idx, str(payload[1]), eff_dim, is_srgb)
+                            uploaded_dds = True
+                        except Exception:
+                            uploaded_dds = False
                     if not uploaded_dds:
-                        rgba = self._decode_native_tile_uint8(img_p, is_scalar=False, max_dim=eff_dim)
+                        rgba = payload[1] if (payload is not None and payload[0] == "raw") else None
+                        if rgba is None:
+                            rgba = self._decode_native_tile_uint8(img_p, is_scalar=False, max_dim=eff_dim)
                         if rgba is not None and rgba.ndim == 3 and rgba.shape[2] == 4:
                             self._scene_mgr.set_mdl_texture_single(t_idx, rgba, is_srgb)
         if extra_tiles:
@@ -817,6 +953,8 @@ class OptixPathTracerEngine:
         self.vram_guard_free_bytes = int(vinfo["free_bytes"])
         self.vram_guard_total_bytes = int(vinfo["total_bytes"])
         self.vram_guard_est_bytes = int(vinfo["est_bytes"])
+        self.recommended_rtx_scale_cap = float(vinfo.get("recommended_rtx_scale_cap", 1.0))
+        self.oidn_cuda_safe = bool(vinfo.get("oidn_cuda_safe", True))
         self.tex_res_cap = int(vinfo["tex_res_cap"])
         if gl_renderer is not None:
             try:
@@ -898,8 +1036,17 @@ class OptixPathTracerEngine:
             if is_deforming:
                 key = ("def", p_path, id(batch), len(verts), id(getattr(batch, "uvs1", None)))
             else:
-                proto_id_key = getattr(batch, "proto_key", None) or id(verts)
-                base_key = ("st", proto_id_key, id(getattr(batch, "smooth_normals", None)), id(getattr(batch, "uvs1", None)))
+                gk = getattr(batch, "geom_key", None)
+                sn = getattr(batch, "smooth_normals", None)
+                uv1 = getattr(batch, "uvs1", None)
+                sn_sig = (len(sn), round(float(sn[0].sum()), 5), round(float(sn[-1].sum()), 5)) if (sn is not None and len(sn) > 0) else (0,)
+                uv1_sig = (len(uv1), round(float(uv1[0].sum()), 5), round(float(uv1[-1].sum()), 5)) if (uv1 is not None and len(uv1) > 0) else (0,)
+                if gk:
+                    base_key = ("gk", gk, sn_sig, uv1_sig)
+                else:
+                    proto_id_key = getattr(batch, "proto_key", None)
+                    v_sig = (len(verts), round(float(verts[0].sum()), 5), round(float(verts[-1].sum()), 5)) if len(verts) > 0 else (0,)
+                    base_key = ("st", proto_id_key or v_sig, v_sig, sn_sig, uv1_sig)
                 mats_seen = seen_mats_by_base.setdefault(base_key, [])
                 if mat_sig in mats_seen:
                     mat_var_idx = mats_seen.index(mat_sig)
@@ -1278,6 +1425,20 @@ class OptixPathTracerEngine:
         if not self._initialized or self._scene_mgr is None:
             return None
         return self._scene_mgr.read_svgf_buffer(int(w), int(h))
+
+    def free_restir_buffers(self) -> None:
+        if self._scene_mgr is not None and hasattr(self._scene_mgr, "free_restir_buffers"):
+            try:
+                self._scene_mgr.free_restir_buffers()
+            except Exception as _exc:
+                _LOGGER.debug("free_restir_buffers failed: %s", _exc)
+
+    def release_oidn_buffers(self) -> None:
+        if self._scene_mgr is not None and hasattr(self._scene_mgr, "release_oidn_buffers"):
+            try:
+                self._scene_mgr.release_oidn_buffers()
+            except Exception as _exc:
+                _LOGGER.debug("release_oidn_buffers failed: %s", _exc)
 
     def denoise_to_gl_zero_copy(self, oidn_denoiser: Any, oidn_tex_id: int, w: int, h: int) -> bool:
         """Runs CUDA OIDN 2.5 directly on VRAM AOVs and copies output into OpenGL texture (0% CPU)."""

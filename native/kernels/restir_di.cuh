@@ -64,18 +64,19 @@ __forceinline__ __device__ float3 di_eval_brdf_cos(
     int enable_diff,
     int enable_spec
 ) {
-    float ndl = di_dot3(make_float3(surf.n_met.x, surf.n_met.y, surf.n_met.z), L);
-    float gndl = di_dot3(make_float3(surf.gn_spec.x, surf.gn_spec.y, surf.gn_spec.z), L);
+    float3 N = surf_N(surf);
+    float3 geom_N = surf_gN(surf);
+    float ndl = di_dot3(N, L);
+    float gndl = di_dot3(geom_N, L);
     if (ndl <= 0.0005f || gndl <= -0.1f) {
         return make_float3(0.0f, 0.0f, 0.0f);
     }
 
-    float3 N = make_float3(surf.n_met.x, surf.n_met.y, surf.n_met.z);
-    float3 base_col = make_float3(surf.alb_dw.x, surf.alb_dw.y, surf.alb_dw.z);
-    float3 F0 = make_float3(surf.f0_valid.x, surf.f0_valid.y, surf.f0_valid.z);
-    float roughness = surf.p_rough.w;
-    float metallic = surf.n_met.w;
-    float diff_w = surf.alb_dw.w;
+    float3 base_col = surf_base_col(surf);
+    float3 F0 = surf_F0(surf);
+    float roughness = surf_rough(surf);
+    float metallic = surf_met(surf);
+    float diff_w = surf_diff_w(surf);
 
     float3 H = di_norm3(make_float3(V.x + L.x, V.y + L.y, V.z + L.z));
     float NDF = di_dist_ggx(N, H, roughness);
@@ -95,27 +96,28 @@ __forceinline__ __device__ float3 di_eval_brdf_cos(
         )
         : make_float3(0.0f, 0.0f, 0.0f);
 
-    float coat_w = fminf(fmaxf(surf.coat_col_w.w, 0.0f), 1.0f);
+    float coat_w = fminf(fmaxf(surf_coat_w(surf), 0.0f), 1.0f);
     float base_coat_atten = 1.0f;
     float3 coat_term = make_float3(0.0f, 0.0f, 0.0f);
     if (coat_w > 0.005f) {
-        float coat_ior = fmaxf(surf.em_pad.w, 1.0f);
+        float coat_ior = fmaxf(surf_coat_ior(surf), 1.0f);
         float cr0 = (coat_ior - 1.0f) / fmaxf(coat_ior + 1.0f, 1.001f);
         float coat_f0 = cr0 * cr0;
         float omv = fminf(fmaxf(1.0f - fmaxf(di_dot3(N, V), 0.0f), 0.0f), 1.0f);
         float Fc_v = coat_f0 + (1.0f - coat_f0) * (omv * omv * omv * omv * omv);
         base_coat_atten = 1.0f - coat_w * Fc_v;
         if (enable_spec != 0) {
-            float coat_r = fminf(fmaxf(surf.coat_r_pad.x, 0.04f), 1.0f);
+            float coat_r = fminf(fmaxf(surf_coat_r(surf), 0.04f), 1.0f);
             float Dc = di_dist_ggx(N, H, coat_r);
             float Gc = di_geom_smith(N, V, L, coat_r);
             float omh = fminf(fmaxf(1.0f - fmaxf(di_dot3(H, V), 0.0f), 0.0f), 1.0f);
             float Fc = coat_f0 + (1.0f - coat_f0) * (omh * omh * omh * omh * omh);
             float c_sp = (Dc * Gc * Fc) / denom;
+            float3 coat_col = surf_coat_col(surf);
             coat_term = make_float3(
-                surf.coat_col_w.x * coat_w * c_sp,
-                surf.coat_col_w.y * coat_w * c_sp,
-                surf.coat_col_w.z * coat_w * c_sp
+                coat_col.x * coat_w * c_sp,
+                coat_col.y * coat_w * c_sp,
+                coat_col.z * coat_w * c_sp
             );
         }
     }
@@ -175,7 +177,7 @@ __forceinline__ __device__ float di_eval_target_pdf(
         out_contrib = make_float3(0.0f, 0.0f, 0.0f);
         return 0.0f;
     }
-    float3 P = make_float3(surf.p_rough.x, surf.p_rough.y, surf.p_rough.z);
+    float3 P = surf_P(surf);
     float3 rad_e;
     di_compute_sample_dir_rad(r, P, out_L, out_dist, rad_e);
     float3 bsdf_cos = di_eval_brdf_cos(

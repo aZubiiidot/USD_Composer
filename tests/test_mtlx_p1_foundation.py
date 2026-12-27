@@ -222,6 +222,7 @@ class TestMtlxP1Foundation(unittest.TestCase):
             self.assertTrue(UsdStageGLRenderer._is_batch_translucent(batch))
             self.assertFalse(vp.renderer._mega_built)
         finally:
+            win._skip_close_save_prompt = True
             win.close()
 
     def test_04_usdshade_to_mtlx_xml_serializer_and_invariant_topo_hash(self):

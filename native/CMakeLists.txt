@@ -81,6 +81,19 @@ endif()
 set(OPENUSD_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/OpenUSD-SDK" CACHE PATH "Path to OpenUSD C++ SDK")
 set(UC_OPENUSD_ENABLED OFF)
 if(EXISTS "${OPENUSD_SDK_DIR}/pxrConfig.cmake")
+    if(NOT DEFINED Python3_EXECUTABLE AND DEFINED Python_EXECUTABLE)
+        set(Python3_EXECUTABLE "${Python_EXECUTABLE}")
+    endif()
+    if(NOT DEFINED Python3_ROOT_DIR AND DEFINED Python_EXECUTABLE)
+        get_filename_component(_uc_py_root "${Python_EXECUTABLE}" DIRECTORY)
+        set(Python3_ROOT_DIR "${_uc_py_root}")
+    endif()
+    if(NOT DEFINED TBB_DIR AND EXISTS "${OPENUSD_SDK_DIR}/lib/cmake/TBB/TBBConfig.cmake")
+        set(TBB_DIR "${OPENUSD_SDK_DIR}/lib/cmake/TBB")
+    endif()
+    if(NOT DEFINED MaterialX_DIR AND EXISTS "${OPENUSD_SDK_DIR}/lib/cmake/MaterialX/MaterialXConfig.cmake")
+        set(MaterialX_DIR "${OPENUSD_SDK_DIR}/lib/cmake/MaterialX")
+    endif()
     list(APPEND CMAKE_PREFIX_PATH "${OPENUSD_SDK_DIR}" "${OPENUSD_SDK_DIR}/lib/cmake")
     find_package(pxr CONFIG QUIET)
     if(pxr_FOUND)
@@ -282,6 +295,7 @@ if(UC_OPTIX_ENABLED)
             -o "${OPTIX_PT_IR}"
             "${OPTIX_PT_SRC}"
         DEPENDS "${OPTIX_PT_SRC}" "${OPTIX_SMOKE_HDR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/pt_types.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/restir_di.cuh"
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/restir_gi.cuh"
             ${_mdl_nvcc_deps}
@@ -304,6 +318,7 @@ if(UC_OPTIX_ENABLED)
             -o "${OPTIX_PT_PTX}"
             "${OPTIX_PT_SRC}"
         DEPENDS "${OPTIX_PT_SRC}" "${OPTIX_SMOKE_HDR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/pt_types.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/restir_di.cuh"
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/restir_gi.cuh"
             ${_mdl_nvcc_deps}
@@ -330,7 +345,7 @@ if(UC_OPTIX_ENABLED)
             -I "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
             -o "${VBO_SYNC_FATBIN}"
             "${VBO_SYNC_SRC}"
-        DEPENDS "${VBO_SYNC_SRC}"
+        DEPENDS "${VBO_SYNC_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/pt_types.h"
         COMMENT "Compiling CUDA VBO sync fatbin module vbo_sync.fatbin"
         VERBATIM
     )
@@ -354,7 +369,7 @@ if(UC_OPTIX_ENABLED)
             -I "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
             -o "${SVGF_FATBIN}"
             "${SVGF_SRC}"
-        DEPENDS "${SVGF_SRC}"
+        DEPENDS "${SVGF_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/pt_types.h"
         COMMENT "Compiling CUDA Temporal SVGF fatbin module cuda_svgf.fatbin"
         VERBATIM
     )

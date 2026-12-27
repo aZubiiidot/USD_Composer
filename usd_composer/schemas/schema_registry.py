@@ -33,6 +33,7 @@ _OPENUSD_BIN_DIR = os.path.normpath(os.path.join(_REPO_ROOT, "third_party", "Ope
 _REGISTERED_DIRS: Set[str] = set()
 _DLL_DIR_HANDLES: List[object] = []
 _USD_MDL_ATEXIT_REGISTERED = False
+_PLUGINS_SCAN_DONE_ROOTS: Optional[tuple] = None
 
 # External DCC plugin names and schema prefixes to exclude
 _EXCLUDED_PLUGIN_NAMES = frozenset({
@@ -327,15 +328,19 @@ def _ensure_usd_mdl_registered(plug_reg: Plug.Registry) -> None:
         atexit.register(_shutdown_usd_mdl_atexit)
 
 
-def ensure_plugins_registered() -> str:
+def ensure_plugins_registered(force: bool = False) -> str:
     """
     Recursively scans `usd_composer/schemas/plugins/` (and user-configured schema directories),
     bootstraps any bare `.usda` schema folders, and registers any new `plugInfo.json` directories.
     Also registers the C++ `usdMdl` Sdr plugin if present under `third_party/usd-mdl/plugin/usd`.
     """
+    global _PLUGINS_SCAN_DONE_ROOTS
+    roots = tuple(_get_search_roots())
+    if (not force) and _PLUGINS_SCAN_DONE_ROOTS == roots:
+        return _PLUGINS_ROOT
     plug_reg = Plug.Registry()
     _ensure_usd_mdl_registered(plug_reg)
-    for root in _get_search_roots():
+    for root in roots:
         if not os.path.isdir(root):
             continue
         for dirpath, _dirnames, filenames in os.walk(root):
@@ -356,6 +361,7 @@ def ensure_plugins_registered() -> str:
                         plug_reg.RegisterPlugins(norm_dir)
                     except Exception as _exc:
                         _LOGGER.warning("Failed registering schema plugin in %s: %s", norm_dir, _exc)
+    _PLUGINS_SCAN_DONE_ROOTS = roots
     return _PLUGINS_ROOT
 
 

@@ -104,6 +104,8 @@ class GraphViewportBridgeMixin:
                 target_node_id=node_id, time_code=self.transport_bar.current_frame
             )
 
+        cur_frame = self.transport_bar.current_frame
+        eval_ver = self.evaluator.eval_version
         for inst in self.workspace.instances:
             w = inst.widget
             if inst.is_pinned or w is None or not shiboken6.isValid(w):
@@ -115,22 +117,28 @@ class GraphViewportBridgeMixin:
             elif inst.panel_type == "ascii_inspector":
                 w.set_selected_node(node)
                 if selected_stage:
+                    inst._last_stage_token = (id(selected_stage), eval_ver, cur_frame, node_id)
                     w.set_stage(selected_stage)
             elif inst.panel_type == "scene_layers":
                 if hasattr(w, "set_selected_node"):
                     w.set_selected_node(node)
                 if selected_stage and _is_tab_active(inst):
+                    inst._last_stage_token = (id(selected_stage), eval_ver, cur_frame)
                     w.set_stage(selected_stage)
             elif inst.panel_type in ("scene_tree", "scene_details"):
                 if selected_stage and _is_tab_active(inst):
+                    inst._last_stage_token = (id(selected_stage), eval_ver, cur_frame)
                     w.set_stage(selected_stage)
 
     def _on_display_flag_changed(self, node_id: Optional[str]):
+        cur_frame = self.transport_bar.current_frame
         viewport_stage = (
-            self.evaluator.evaluate_to_node(target_node_id=node_id, time_code=self.transport_bar.current_frame)
+            self.evaluator.evaluate_to_node(target_node_id=node_id, time_code=cur_frame)
             if node_id
             else None
         )
+        eval_ver = self.evaluator.eval_version
+        stage_tok = (id(viewport_stage), eval_ver, cur_frame) if viewport_stage is not None else None
         has_active_sel = bool(getattr(self, "_active_selected_node_id", None) and self._active_selected_node_id in self.graph.nodes)
         for inst in self.workspace.instances:
             w = inst.widget
@@ -138,10 +146,13 @@ class GraphViewportBridgeMixin:
                 continue
             if inst.panel_type == "viewport":
                 inst.pinned_node_id = node_id
+                inst._last_stage_token = stage_tok
                 w.set_stage(viewport_stage)
             elif not has_active_sel and inst.panel_type in ("scene_tree", "scene_details", "scene_layers"):
                 inst.pinned_node_id = node_id
-                w.set_stage(viewport_stage)
+                if viewport_stage is not None:
+                    inst._last_stage_token = stage_tok
+                    w.set_stage(viewport_stage)
 
     def _on_node_renamed(self, old_name: str, new_name: str):
         renamed_node = None

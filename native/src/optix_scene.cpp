@@ -68,6 +68,33 @@ bool read_file_bytes(const std::string& path, std::vector<char>& out) {
     return static_cast<bool>(ifs.read(out.data(), sz));
 }
 
+static inline float half_bits_to_float(uint16_t h) {
+    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16u;
+    uint32_t exp = (h >> 10u) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t out = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out = sign;
+        } else {
+            exp = 127u - 15u + 1u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1u;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            out = sign | (exp << 23u) | (mant << 13u);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        out = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
+    }
+    float res = 0.0f;
+    std::memcpy(&res, &out, sizeof(float));
+    return res;
+}
+
 std::string sanitize_log(const char* s) {
     if (!s) return {};
     std::string out;
@@ -339,6 +366,7 @@ void OptixSceneManager::destroy_pt_pipeline() {
         fn_copy_vbo_ = nullptr;
         fn_oidn_prep_ = nullptr;
         fn_oidn_unpack_ = nullptr;
+        fn_pack_prev_nd_ = nullptr;
     }
     if (svgf_mod_) {
         cuModuleUnload(svgf_mod_);
@@ -348,6 +376,19 @@ void OptixSceneManager::destroy_pt_pipeline() {
         fn_svgf_remod_ = nullptr;
     }
     svgf_ping_ = 0;
+    release_oidn_buffers();
+}
+
+void OptixSceneManager::free_restir_buffers() {
+    if (!session_) return;
+    cudaDeviceSynchronize();
+    session_->free_restir_buffers();
+}
+
+void OptixSceneManager::release_oidn_buffers() {
+    if (session_ && session_->ctx_state().initialized()) {
+        cudaDeviceSynchronize();
+    }
     if (d_oidn_col_) { cudaFree(reinterpret_cast<void*>(d_oidn_col_)); d_oidn_col_ = 0; }
     if (d_oidn_alb_) { cudaFree(reinterpret_cast<void*>(d_oidn_alb_)); d_oidn_alb_ = 0; }
     if (d_oidn_nrm_) { cudaFree(reinterpret_cast<void*>(d_oidn_nrm_)); d_oidn_nrm_ = 0; }
@@ -674,6 +715,7 @@ bool OptixSceneManager::build_pt_pipeline(
         }
         cuModuleGetFunction(&fn_oidn_prep_, vbo_mod_, "oidn_prepare_aovs_kernel");
         cuModuleGetFunction(&fn_oidn_unpack_, vbo_mod_, "oidn_unpack_rgba_kernel");
+        cuModuleGetFunction(&fn_pack_prev_nd_, vbo_mod_, "pack_prev_normal_depth_kernel");
 
         // Load sibling cuda_svgf.fatbin (Minifazis 5.3 CUDA Temporal SVGF)
         size_t sep = vbo_sync_ptx_path.find_last_of("/\\");
@@ -1456,8 +1498,8 @@ bool OptixSceneManager::render_frame(
     lp.color_out = reinterpret_cast<float4*>(session_->color_dev_ptr());
     lp.albedo_out = reinterpret_cast<float4*>(session_->albedo_dev_ptr());
     lp.normal_depth_out = reinterpret_cast<float4*>(session_->normal_depth_dev_ptr());
-    lp.motion_out = reinterpret_cast<float4*>(session_->motion_dev_ptr());
-    lp.prev_normal_depth_out = reinterpret_cast<float4*>(session_->prev_normal_depth_dev_ptr());
+    lp.motion_out = reinterpret_cast<ushort4*>(session_->motion_dev_ptr());
+    lp.prev_normal_depth_out = reinterpret_cast<uint2*>(session_->prev_normal_depth_dev_ptr());
     lp.traversable = static_cast<uint64_t>(ias_handle_);
     lp.proto_geoms = reinterpret_cast<const ProtoGeomData*>(d_proto_geoms_);
     lp.inst_xforms = reinterpret_cast<const InstXformData*>(d_inst_xforms_);
@@ -1522,8 +1564,10 @@ bool OptixSceneManager::render_frame(
         lp.gi_init = reinterpret_cast<ReSTIRGIReservoir*>(session_->gi_init_dev_ptr());
         lp.gi_res_out = reinterpret_cast<ReSTIRGIReservoir*>(session_->gi_res_dev_ptr(1 - restir_ping_));
         lp.restir_surfaces = reinterpret_cast<ReSTIRSurface*>(session_->restir_surfaces_dev_ptr());
-        lp.demod_out = reinterpret_cast<float4*>(session_->demod_dev_ptr());
-        lp.spec_albedo_out = reinterpret_cast<float4*>(session_->spec_albedo_dev_ptr());
+        lp.demod_out = reinterpret_cast<ushort4*>(session_->demod_dev_ptr());
+        lp.spec_albedo_out = reinterpret_cast<ushort4*>(session_->spec_albedo_dev_ptr());
+    } else {
+        session_->free_restir_buffers();
     }
 
     cudaStream_t st = session_->ctx_state().stream();
@@ -1576,7 +1620,15 @@ bool OptixSceneManager::render_frame(
     if (gbuf_tex_id && !session_->copy_linear_to_gl_image("gbuf", session_->normal_depth_dev_ptr(), w, h, out_error)) return false;
 
     // Minifazis 5.1: snapshot current frame state for next frame's motion vectors & disocclusion
-    session_->snapshot_prev_normal_depth(out_error);
+    if (fn_pack_prev_nd_) {
+        uint64_t gbuf_p = session_->normal_depth_dev_ptr();
+        uint64_t prev_p = session_->prev_normal_depth_dev_ptr();
+        uint32_t npix_u = w * h;
+        void* p_args[] = {&gbuf_p, &prev_p, &npix_u};
+        cuLaunchKernel(fn_pack_prev_nd_, (npix_u + 255u) / 256u, 1, 1, 256, 1, 1, 0, st, p_args, nullptr);
+    } else {
+        session_->snapshot_prev_normal_depth(out_error);
+    }
     for (auto& kv : protos_) {
         ProtoGasSlot& pslot = kv.second;
         if (pslot.prev_v4_dirty && pslot.d_prev_v4 && pslot.d_v4 && pslot.num_tris > 0) {
@@ -1648,13 +1700,13 @@ bool OptixSceneManager::prepare_oidn_aovs(
         oidn_pixels_cap_ = 0;
 
         const size_t f3_bytes = npix * 3u * sizeof(float);
-        const size_t f4_bytes = npix * sizeof(float4);
+        const size_t h4_bytes = npix * sizeof(ushort4);
         void* p_col = nullptr; void* p_alb = nullptr; void* p_nrm = nullptr; void* p_out = nullptr; void* p_rgba = nullptr;
         if (cudaMalloc(&p_col, f3_bytes) != cudaSuccess
             || cudaMalloc(&p_alb, f3_bytes) != cudaSuccess
             || cudaMalloc(&p_nrm, f3_bytes) != cudaSuccess
             || cudaMalloc(&p_out, f3_bytes) != cudaSuccess
-            || cudaMalloc(&p_rgba, f4_bytes) != cudaSuccess) {
+            || cudaMalloc(&p_rgba, h4_bytes) != cudaSuccess) {
             if (p_col) cudaFree(p_col);
             if (p_alb) cudaFree(p_alb);
             if (p_nrm) cudaFree(p_nrm);
@@ -1742,16 +1794,20 @@ bool OptixSceneManager::read_motion_buffer(uint32_t width, uint32_t height, floa
         out_error = "Motion buffer dimension mismatch";
         return false;
     }
-    const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(float4);
+    const size_t n4 = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    std::vector<uint16_t> tmp(n4);
     cudaError_t cerr = cudaMemcpy(
-        out_rgba4,
+        tmp.data(),
         reinterpret_cast<const void*>(session_->motion_dev_ptr()),
-        bytes,
+        n4 * sizeof(uint16_t),
         cudaMemcpyDeviceToHost
     );
     if (cerr != cudaSuccess) {
         out_error = std::string("cudaMemcpy(read_motion_buffer) failed: ") + cudaGetErrorString(cerr);
         return false;
+    }
+    for (size_t i = 0; i < n4; ++i) {
+        out_rgba4[i] = half_bits_to_float(tmp[i]);
     }
     return true;
 }
@@ -1771,11 +1827,17 @@ bool OptixSceneManager::read_restir_buffers(
         out_error = "ReSTIR buffer dimension mismatch";
         return false;
     }
-    const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(float4);
-    if (cudaMemcpy(out_demod4, reinterpret_cast<const void*>(session_->demod_dev_ptr()), bytes, cudaMemcpyDeviceToHost) != cudaSuccess
-        || cudaMemcpy(out_spec4, reinterpret_cast<const void*>(session_->spec_albedo_dev_ptr()), bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    const size_t n4 = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    const size_t hbytes = n4 * sizeof(uint16_t);
+    std::vector<uint16_t> tmp_d(n4), tmp_s(n4);
+    if (cudaMemcpy(tmp_d.data(), reinterpret_cast<const void*>(session_->demod_dev_ptr()), hbytes, cudaMemcpyDeviceToHost) != cudaSuccess
+        || cudaMemcpy(tmp_s.data(), reinterpret_cast<const void*>(session_->spec_albedo_dev_ptr()), hbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
         out_error = "cudaMemcpy(read_restir_buffers) failed";
         return false;
+    }
+    for (size_t i = 0; i < n4; ++i) {
+        out_demod4[i] = half_bits_to_float(tmp_d[i]);
+        out_spec4[i] = half_bits_to_float(tmp_s[i]);
     }
     return true;
 }
@@ -1882,10 +1944,14 @@ bool OptixSceneManager::read_svgf_buffer(uint32_t width, uint32_t height, float*
         out_error = "SVGF buffer dimension mismatch";
         return false;
     }
-    const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(float4);
-    if (cudaMemcpy(out_rgba4, reinterpret_cast<const void*>(session_->svgf_out_dev_ptr()), bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    const size_t n4 = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    std::vector<uint16_t> tmp(n4);
+    if (cudaMemcpy(tmp.data(), reinterpret_cast<const void*>(session_->svgf_out_dev_ptr()), n4 * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
         out_error = "cudaMemcpy(read_svgf_buffer) failed";
         return false;
+    }
+    for (size_t i = 0; i < n4; ++i) {
+        out_rgba4[i] = half_bits_to_float(tmp[i]);
     }
     return true;
 }
@@ -2472,7 +2538,7 @@ OptixSceneManager::VramUsageBreakdown OptixSceneManager::get_vram_usage() const 
     if (d_light_cdf_) out.lights_bytes += light_cdf_capacity_;
 
     if (oidn_pixels_cap_ > 0 && d_oidn_col_) {
-        out.oidn_bytes = static_cast<uint64_t>(oidn_pixels_cap_) * (sizeof(float) * 3u * 4u + sizeof(float4));
+        out.oidn_bytes = static_cast<uint64_t>(oidn_pixels_cap_) * (sizeof(float) * 3u * 4u + sizeof(ushort4));
     }
     out.aov_bytes = session_ ? static_cast<uint64_t>(session_->aov_vram_bytes()) : 0ull;
     out.total_bytes = out.protos_bytes + out.tiles_bytes + out.mdl_bytes + out.ias_bytes + out.lights_bytes + out.oidn_bytes + out.aov_bytes;
@@ -2747,6 +2813,9 @@ bool OptixSceneManager::prepare_mdl_materials(
         r.cutout_idx        = s.has_cutout_expr ? static_cast<int32_t>(s.cutout_func_index) : -1;
         r.thin_walled       = s.thin_walled ? 1 : 0;
         r.cutout_const      = s.cutout_is_const ? s.cutout_const : 1.0f;
+        r.cutout_uv0_only   = s.cutout_uv0_only ? 1 : 0;
+        r.cutout_tex_idx    = s.cutout_tex_idx;
+        r.cutout_tex_chan   = s.cutout_tex_chan;
         r.emit_const_pad    = make_float4(
             s.emission_intensity_const[0], s.emission_intensity_const[1], s.emission_intensity_const[2],
             (s.emission_intensity_is_const && (s.emission_intensity_const[0] > 0.0f || s.emission_intensity_const[1] > 0.0f || s.emission_intensity_const[2] > 0.0f)) ? 1.0f : 0.0f

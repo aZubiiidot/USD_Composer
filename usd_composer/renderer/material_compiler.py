@@ -741,7 +741,13 @@ class MaterialCompiler:
         if ser is None:
             return False
 
-        if hasattr(_NATIVE, "mtlx_validate"):
+        codegen_key = (ser.topology_hash, ser.shader_node_name, ser.material_name)
+        cache_mat_key = (mat.GetPath().pathString if mat else ser.material_name, ser.topology_hash)
+        # Validate MaterialX XML on cold compile / topology change; skip redundant ~90ms stdlib
+        # re-parse during 60Hz live uniform scrubbing once already validated and compiled.
+        if hasattr(_NATIVE, "mtlx_validate") and not (
+            codegen_key in _MTLX_CODEGEN_CACHE and cache_mat_key in _MTLX_COMPILED_CACHE
+        ):
             try:
                 ok_v, err_v = _NATIVE.mtlx_validate(ser.xml)
                 if not ok_v:
@@ -763,7 +769,6 @@ class MaterialCompiler:
         if not has_mdl_sdk:
             return False
 
-        codegen_key = (ser.topology_hash, ser.shader_node_name, ser.material_name)
         cg = _MTLX_CODEGEN_CACHE.get(codegen_key)
         if cg is None:
             try:

@@ -58,6 +58,7 @@ class TestUIViewportAndReference(unittest.TestCase):
         self.win = ComposerMainWindow()
 
     def tearDown(self):
+        self.win._skip_close_save_prompt = True
         self.win.close()
         self.win.deleteLater()
         self.win = None

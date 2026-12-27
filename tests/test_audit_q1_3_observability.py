@@ -436,6 +436,7 @@ class TestAuditQ13Observability(unittest.TestCase):
             self.assertTrue(win.busy_progress.isHidden())
         finally:
             unregister_busy_handler()
+            win._skip_close_save_prompt = True
             win.close()
             del win
             self._flush_qt()

@@ -267,23 +267,38 @@ def _classify_base_model(ident: str) -> str:
     return ""
 
 
+_MDL_SEARCH_PATHS_CACHE: Dict[Tuple[Any, ...], List[str]] = {}
+
+
 def get_default_mdl_search_paths() -> List[str]:
     """Returns configured & built-in standalone MDL library search paths."""
-    paths: List[str] = []
     use_system_mdl = False
+    pref_paths_raw: Tuple[str, ...] = ()
     try:
         from usd_composer.core.preferences import PreferencesManager
         prefs = PreferencesManager.get_instance()
         use_system_mdl = bool(prefs.get("usd.use_system_mdl_paths", False))
         pref_paths = prefs.get("usd.mdl_search_paths", []) or []
-        for raw_p in pref_paths:
-            sp = str(raw_p).strip()
-            if sp and os.path.isdir(sp):
-                norm = os.path.normpath(os.path.abspath(sp))
-                if norm not in paths:
-                    paths.append(norm)
+        pref_paths_raw = tuple(str(raw_p).strip() for raw_p in pref_paths if str(raw_p).strip())
     except Exception as _exc:
         _LOGGER.debug("Optional MDL preference lookup skipped: %s", _exc)
+
+    cache_k = (
+        use_system_mdl,
+        pref_paths_raw,
+        os.environ.get("MDL_SYSTEM_PATH", "") if use_system_mdl else "",
+        os.environ.get("MDL_USER_PATH", "") if use_system_mdl else "",
+    )
+    cached = _MDL_SEARCH_PATHS_CACHE.get(cache_k)
+    if cached is not None:
+        return list(cached)
+
+    paths: List[str] = []
+    for sp in pref_paths_raw:
+        if sp and os.path.isdir(sp):
+            norm = os.path.normpath(os.path.abspath(sp))
+            if norm not in paths:
+                paths.append(norm)
     if use_system_mdl:
         for env_var in ("MDL_SYSTEM_PATH", "MDL_USER_PATH"):
             raw = os.environ.get(env_var, "")
@@ -308,6 +323,7 @@ def get_default_mdl_search_paths() -> List[str]:
             norm_c = os.path.normpath(os.path.abspath(c))
             if norm_c not in paths:
                 paths.append(norm_c)
+    _MDL_SEARCH_PATHS_CACHE[cache_k] = list(paths)
     return paths
 
 
@@ -918,25 +934,44 @@ class MdlSdkDistiller:
     _last_error: Optional[str] = None
     _session_distill_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     _live_class_entries: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    _registered_search_paths: set = set()
 
     @classmethod
     def ensure_initialized(cls, extra_paths: Optional[List[str]] = None) -> bool:
+        try:
+            from usd_composer.renderer import usd_composer_native as _NATIVE
+        except ImportError:
+            return False
+        if cls._sdk_ready and _NATIVE.mdl_is_initialized():
+            if not extra_paths:
+                return True
+            unseen = [
+                os.path.normpath(os.path.abspath(ep))
+                for ep in extra_paths
+                if ep and os.path.isdir(ep)
+            ]
+            new_dirs = [d for d in unseen if d not in cls._registered_search_paths]
+            if not new_dirs:
+                return True
+            for p in new_dirs:
+                _NATIVE.mdl_add_search_path(p)
+                cls._registered_search_paths.add(p)
+            return True
+
         try:
             from usd_composer.schemas import ensure_plugins_registered
             ensure_plugins_registered()
         except Exception as _exc:
             _LOGGER.debug("ensure_plugins_registered failed in MDL init: %s", _exc)
-        try:
-            from usd_composer.renderer import usd_composer_native as _NATIVE
-        except ImportError:
-            return False
         if not getattr(_NATIVE, "has_mdl_sdk", lambda: False)():
             return False
         paths = get_default_mdl_search_paths()
         if extra_paths:
             for ep in extra_paths:
-                if ep and os.path.isdir(ep) and ep not in paths:
-                    paths.append(ep)
+                if ep:
+                    nep = os.path.normpath(os.path.abspath(ep))
+                    if os.path.isdir(nep) and nep not in paths:
+                        paths.append(nep)
         use_system_mdl = False
         try:
             from usd_composer.core.preferences import PreferencesManager
@@ -956,13 +991,17 @@ class MdlSdkDistiller:
             _NATIVE.mdl_init("", paths, use_system_mdl)
         else:
             for p in paths:
-                _NATIVE.mdl_add_search_path(p)
+                if p not in cls._registered_search_paths:
+                    _NATIVE.mdl_add_search_path(p)
+        cls._registered_search_paths.update(paths)
         if not getattr(cls, "_atexit_registered", False) and hasattr(_NATIVE, "mdl_shutdown"):
             import atexit
             cls._atexit_registered = True
 
             def _shutdown_mdl():
                 cls._live_class_entries.clear()
+                cls._registered_search_paths.clear()
+                cls._sdk_ready = False
                 try:
                     _NATIVE.mdl_shutdown()
                 except Exception as _exc:
@@ -1232,6 +1271,48 @@ class MdlSdkDistiller:
             if ir.emission_weight <= 1e-4:
                 ir.emission_weight = 1.0
             ir.emission_color = (1.0, 1.0, 1.0)
+
+        # Ensure source PNG/image resources referenced inside distilled custom .mdl materials
+        # (including UsdShade parameter overrides) receive sidecar .dds caches in background.
+        try:
+            from usd_composer.renderer.textures import TextureManager
+            if bool(getattr(TextureManager, "AUTO_GENERATE_DDS_SIDECARS", True)):
+                norm_n = os.path.normpath(os.path.abspath(t_norm)) if t_norm else ""
+                scalar_cands = {
+                    os.path.normpath(os.path.abspath(sp))
+                    for sp in (t_rough, t_met, t_op)
+                    if sp
+                }
+                cand_files: List[str] = list(ir.mdl_resource_files or ())
+                for pk, pv in (parsed.params or {}).items():
+                    if isinstance(pv, str) and pv:
+                        ext_l = os.path.splitext(pv)[1].lower()
+                        if ext_l in (".png", ".jpg", ".jpeg", ".tga", ".bmp", ".tif", ".tiff", ".exr", ".hdr"):
+                            cand_files.append(pv)
+                            if "normal" in pk.lower() and not norm_n and os.path.isfile(pv):
+                                norm_n = os.path.normpath(os.path.abspath(pv))
+                prewarm_entries: List[Tuple[str, str, bool]] = []
+                seen_nrf = set()
+                for rf in cand_files:
+                    if not rf or not os.path.isfile(rf):
+                        continue
+                    nrf = os.path.normpath(os.path.abspath(rf))
+                    if nrf in seen_nrf:
+                        continue
+                    seen_nrf.add(nrf)
+                    if nrf == norm_n:
+                        prewarm_entries.append((nrf, "normal", False))
+                    elif nrf in scalar_cands:
+                        prewarm_entries.append((nrf, "auto", False))
+                    else:
+                        prewarm_entries.append((nrf, "auto", False))
+                if prewarm_entries:
+                    TextureManager.prewarm_sidecar_dds_async(
+                        prewarm_entries,
+                        exclude_dir=cls._get_bake_dir(),
+                    )
+        except Exception as _exc:
+            _LOGGER.debug("MDL resource sidecar DDS prewarm skipped: %s", _exc)
 
         return ir
 

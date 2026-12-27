@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <vector_types.h>
+#include "pt_types.h"
 
 extern "C" __global__ void copy_vbo_pos_norm_kernel(
     const float* __restrict__ vbo_pos,
@@ -81,16 +82,28 @@ extern "C" __global__ void oidn_prepare_aovs_kernel(
 
 extern "C" __global__ void oidn_unpack_rgba_kernel(
     const float* __restrict__ src_out_f3,
-    float4* __restrict__ dst_out_f4,
+    ushort4* __restrict__ dst_out_h4,
     uint32_t num_pixels
 ) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= num_pixels) return;
     uint32_t o = i * 3u;
-    dst_out_f4[i] = make_float4(
+    dst_out_h4[i] = uc_optix::pack_h4(
         fmaxf(src_out_f3[o], 0.0f),
         fmaxf(src_out_f3[o + 1u], 0.0f),
         fmaxf(src_out_f3[o + 2u], 0.0f),
         1.0f
     );
+}
+
+extern "C" __global__ void pack_prev_normal_depth_kernel(
+    const float4* __restrict__ src_gbuf,
+    uint2* __restrict__ dst_prev_nd,
+    uint32_t num_pixels
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_pixels) return;
+    float4 g = src_gbuf[i];
+    float3 n = make_float3(g.x * 2.0f - 1.0f, g.y * 2.0f - 1.0f, g.z * 2.0f - 1.0f);
+    dst_prev_nd[i] = make_uint2(uc_optix::pack_oct_snorm16(n), __float_as_uint(g.w));
 }

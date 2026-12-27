@@ -42,7 +42,17 @@ class OIDNDenoiser:
         self._pending_job: Optional[tuple] = None
         self._ready_result: Optional[tuple] = None
 
-    def _ensure_device(self) -> bool:
+    def _ensure_device(self, force_cpu: bool = False) -> bool:
+        if force_cpu and self._is_cuda and self._device is not None:
+            self._release_filter_and_buffers()
+            try:
+                self._device.release()
+            except Exception as _exc:
+                _LOGGER.debug("OIDN CUDA device release for CPU fallback: %s", _exc)
+            self._device = None
+            self._is_cuda = False
+            self._init_attempted = False
+            self.is_available = False
         if self._init_attempted:
             return self.is_available
         self._init_attempted = True
@@ -55,18 +65,19 @@ class OIDNDenoiser:
 
         dev = None
         is_cuda = False
-        try:
-            if pyoidn.Device.is_cuda_available():
-                cand = pyoidn.Device(pyoidn.OIDN_DEVICE_TYPE_CUDA)
-                cand.commit()
-                if cand.get_error() is None:
-                    dev = cand
-                    is_cuda = True
-                else:
-                    cand.release()
-        except Exception:
-            dev = None
-            is_cuda = False
+        if not force_cpu:
+            try:
+                if pyoidn.Device.is_cuda_available():
+                    cand = pyoidn.Device(pyoidn.OIDN_DEVICE_TYPE_CUDA)
+                    cand.commit()
+                    if cand.get_error() is None:
+                        dev = cand
+                        is_cuda = True
+                    else:
+                        cand.release()
+            except Exception:
+                dev = None
+                is_cuda = False
 
         if dev is None:
             try:
@@ -91,6 +102,20 @@ class OIDNDenoiser:
         self.is_available = True
         self.backend_label = "OIDN CUDA" if is_cuda else "OIDN CPU"
         return True
+
+    def release_cuda_workspace(self) -> None:
+        """Releases CUDA OIDN buffers and device arena cleanly without shutting down the worker thread."""
+        with self._lock:
+            self._release_filter_and_buffers()
+            if self._device is not None and self._is_cuda:
+                try:
+                    self._device.release()
+                except Exception as _exc:
+                    _LOGGER.debug("OIDN CUDA release error: %s", _exc)
+                self._device = None
+                self._is_cuda = False
+                self._init_attempted = False
+                self.is_available = False
 
     def _release_filter_and_buffers(self):
         for attr in ("_buf_color", "_buf_albedo", "_buf_normal", "_buf_output", "_filter", "_shared_filter"):
@@ -352,11 +377,12 @@ class OIDNDenoiser:
         accum_rgba: np.ndarray,
         albedo_rgba: np.ndarray,
         gbuf_rgba: np.ndarray,
+        force_cpu: bool = False,
     ) -> bool:
         """Queues non-blocking background OIDN execution, dropping stale intermediate frames."""
-        if not self._ensure_device():
-            return False
         with self._lock:
+            if not self._ensure_device(force_cpu=force_cpu):
+                return False
             self._ensure_worker_started()
             self._generation = int(generation)
             self._pending_job = (int(generation), int(sample_count), accum_rgba, albedo_rgba, gbuf_rgba)

@@ -2,6 +2,7 @@
 NodeGraph data model for USD Composer.
 """
 
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Set, Callable, Tuple, TYPE_CHECKING
 if TYPE_CHECKING:
     from usd_composer.nodes.base import BaseNode
@@ -57,6 +58,8 @@ class NodeGraph:
         self.display_node_id: Optional[str] = None
         self._display_history: List[str] = []
         self._node_param_cbs: Dict[str, List[Tuple[Any, Any]]] = {}
+        self._batch_depth: int = 0
+        self._batch_dirty: bool = False
 
         # Event callbacks
         self.on_node_added: List[Callable[["BaseNode"], None]] = []
@@ -291,7 +294,22 @@ class NodeGraph:
         for conn in self.get_outgoing_connections(node_id):
             self._mark_node_and_downstream_dirty(conn.target_node_id)
 
+    @contextmanager
+    def batch_updates(self):
+        """Coalesces multiple graph topology edits into a single on_graph_dirty notification."""
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth = max(0, self._batch_depth - 1)
+            if self._batch_depth == 0 and self._batch_dirty:
+                self._batch_dirty = False
+                self._notify_dirty()
+
     def _notify_dirty(self):
+        if self._batch_depth > 0:
+            self._batch_dirty = True
+            return
         for cb in self.on_graph_dirty:
             cb()
 

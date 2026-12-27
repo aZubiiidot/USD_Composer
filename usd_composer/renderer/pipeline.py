@@ -136,6 +136,8 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         self.dome_rotation_euler: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.has_dome_light: bool = False
         self.has_authored_lights: bool = False
+        self._lookdev_vram_epoch: int = 0
+        self._defer_uncached_dome_ibl: bool = False
         self.lighting_mode: str = "Scene Lights"  # "Scene Lights", "Headlight", "Unlit"
         self.color_mode: str = "ACES"            # "ACES", "sRGB", "Raw"
         self.show_dome_background: bool = False
@@ -193,6 +195,7 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         self.auto_lod_poly_budget: int = 8_000_000
         self.auto_lod_instanced_budget: int = 24_000_000
         self.keep_lod_for_rtx: bool = False
+        self._has_auto_subdiv_candidates: bool = False
         self.rtx_vram_guard_active: bool = False
         self.rtx_vram_guard_reason: str = ""
         self.last_dedup_stats: Dict[str, Any] = {}
@@ -386,6 +389,10 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         self._mega_cutout_set: Set[int] = set()
         self._mega_batch_set: Set[int] = set()
         self._mega_excluded: Set[int] = set()
+        self._inst_mega_buckets: Dict[Tuple[bool, int], Dict[str, Any]] = {}
+        self._inst_mega_sig: Optional[Tuple[Any, ...]] = None
+        self._inst_mega_member_batches: Set[int] = set()
+        self._inst_mega_member_sgs: Set[Any] = set()
         self.last_draw_call_stats: Dict[str, Any] = {}
         self._mega_wire_built: bool = False
         self._mega_wire_vao: int = 0
@@ -557,7 +564,8 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         self._gl_deformer.clear()
         self._reset_static_group_culling_state()
         self._scene_index.clear()
-        self._has_animated_instancers = False
+        self._has_animated_instancers: bool = False
+        self._has_auto_subdiv_candidates = False
         self._skel_evaluator.clear()
         self.invalidate_mega_vbo()
         if clear_gpu_cache or len(self._gpu_mesh_cache) > 2500:
@@ -663,6 +671,7 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
 
     def release_lookdev_vram(self, release_arrays: bool = True, ctx_token: Optional[int] = None):
         """Releases heavy OpenGL LookDev FBOs, shadow atlas, MegaVBO/VAO/VBOs, culler, and texture arrays."""
+        self._lookdev_vram_epoch = int(getattr(self, "_lookdev_vram_epoch", 0)) + 1
         self.release_lookdev_buffers()
         self.reset_temporal_history(reset_hdr=True)
         if getattr(self, "_shadow_fbo", 0):
@@ -823,10 +832,17 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         )
         ibl_scale = 1.0
         if dome_active and self.dome_texture_path and self.dome_intensity > 1e-6:
-            peaks, ibl_scale = TextureManager.get_dome_peaks(
-                self.dome_texture_path,
-                dome_format=int(getattr(self, "dome_texture_format", 0) or 0),
-            )
+            fmt = int(getattr(self, "dome_texture_format", 0) or 0)
+            if getattr(self, "_defer_uncached_dome_ibl", False):
+                peaks, ibl_scale = TextureManager.peek_dome_peaks(
+                    self.dome_texture_path,
+                    dome_format=fmt,
+                )
+            else:
+                peaks, ibl_scale = TextureManager.get_dome_peaks(
+                    self.dome_texture_path,
+                    dome_format=fmt,
+                )
             if peaks:
                 dome_to_world = self.dome_rotation_mat
                 virt_lights: List[RenderLightInfo] = []
@@ -1214,6 +1230,32 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         self.invalidate_shadow_cache()
         return True
 
+    def try_adopt_light_only_stage(
+        self,
+        prev_stage: Optional[Usd.Stage],
+        new_stage: Optional[Usd.Stage],
+        time_code: float = 0.0,
+    ) -> bool:
+        """Adopts new_stage in-place when prev_stage -> new_stage differs only in UsdLux lights/containers."""
+        if prev_stage is None or new_stage is None:
+            return False
+        try:
+            from usd_composer.renderer.stage_diff import stages_differ_only_in_lights
+
+            if not stages_differ_only_in_lights(
+                prev_stage,
+                new_stage,
+                time_code=float(time_code),
+                last_time_code=float(getattr(self, "_last_time_code", 0.0)),
+            ):
+                return False
+        except Exception as _exc:
+            _LOGGER.debug("stages_differ_only_in_lights failed: %s", _exc)
+            return False
+        self._last_stage = new_stage
+        self._last_time_code = float(time_code)
+        return self.refresh_lights_from_stage(new_stage, time_code)
+
     def try_incremental_stage_update(
         self, stage: Optional[Usd.Stage], time_code: float, dirty_bits: DirtyBits
     ) -> str:
@@ -1550,6 +1592,8 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
                 except Exception as _exc:
                     _LOGGER.debug("PointInstancer animation detection failed on %s: %s", prim.GetPath(), _exc)
                 inst_batches = pi_ext.extract_batches(prim, tc, xform_cache, bbox_cache, stage, prim_purpose)
+                if getattr(gprim_ext, "_has_auto_subdiv_candidates", False):
+                    self._has_auto_subdiv_candidates = True
                 for b in inst_batches:
                     idx = len(self.batches)
                     self.batches.append(b)
@@ -1609,6 +1653,9 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             self.total_faces += nb.face_count * n_inst
 
         if self.batches:
+            ext_cur = getattr(self, "_stage_gprim_extractor", None)
+            if ext_cur is not None and getattr(ext_cur, "_has_auto_subdiv_candidates", False):
+                self._has_auto_subdiv_candidates = True
             self._bbox_mins = np.array(
                 [[float(b.world_bbox_min[0]), float(b.world_bbox_min[1]), float(b.world_bbox_min[2])] for b in self.batches],
                 dtype=np.float32,
@@ -2837,12 +2884,21 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         if dome_active and self.dome_texture_path and self.dome_intensity > 1e-6:
             cm = ColorManager.get_instance()
             dome_cs = cm.resolve_file_colorspace(self.dome_texture_path)
-            dome_bundle = TextureManager.get_dome_ibl_bundle(
-                self.dome_texture_path,
-                dome_cs,
-                subtract_sun=bool(self.enable_shadows),
-                dome_format=int(getattr(self, "dome_texture_format", 0) or 0),
-            )
+            fmt = int(getattr(self, "dome_texture_format", 0) or 0)
+            if getattr(self, "_defer_uncached_dome_ibl", False):
+                dome_bundle = TextureManager.peek_dome_ibl_bundle(
+                    self.dome_texture_path,
+                    dome_cs,
+                    subtract_sun=bool(self.enable_shadows),
+                    dome_format=fmt,
+                )
+            else:
+                dome_bundle = TextureManager.get_dome_ibl_bundle(
+                    self.dome_texture_path,
+                    dome_cs,
+                    subtract_sun=bool(self.enable_shadows),
+                    dome_format=fmt,
+                )
             if dome_bundle is not None and dome_bundle.get("virtual_sun") is not None:
                 local_dir, sun_col, sun_intens = dome_bundle["virtual_sun"]
                 w_to_l = self.dome_rotation_mat @ np.array(local_dir, dtype=np.float32)
@@ -3000,6 +3056,247 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             self._static_group_bbox_mins = None
             self._static_group_bbox_maxs = None
         self._static_groups_sig = sg_sig
+
+    def _ensure_inst_mega_buckets(
+        self,
+        mega_active: bool,
+        mega_set: Set[int],
+        mega_excl: Set[int],
+    ) -> None:
+        """Packs >=4 non-deforming instanced prototypes per (is_cutout, bucket_id) into MultiDrawIndirect buckets."""
+        if not hasattr(GL, "glMultiDrawArraysIndirect") or not self._gl_culler.ensure_packed_compiled():
+            if self._inst_mega_buckets:
+                self.invalidate_inst_mega_buckets()
+                self._flush_pending_gpu_deletes()
+            return
+        sig = (
+            int(getattr(self, "_scene_revision", 0)),
+            int(getattr(self, "_xform_revision", 0)),
+            int(getattr(self, "_mat_ssbo_revision", -1)),
+            frozenset(self.active_purposes),
+            frozenset(self.locally_muted_prims),
+            bool(self.show_textures),
+            bool(mega_active),
+            len(mega_set),
+            len(mega_excl),
+            len(self.batches),
+        )
+        if sig == getattr(self, "_inst_mega_sig", None):
+            return
+
+        self.invalidate_inst_mega_buckets()
+        self._flush_pending_gpu_deletes()
+        self._inst_mega_sig = sig
+
+        mat_ids = self._material_ssbo.batch_mat_ids
+        bucket_ids = self._material_ssbo.batch_bucket_ids
+        active_purp = self.active_purposes
+
+        # Group candidate indirect items by (is_cutout, bucket_id)
+        grouped: Dict[Tuple[bool, int], List[Tuple[str, Any, Any, int, frozenset]]] = {}
+        for idx, batch in enumerate(self.batches):
+            if batch.purpose not in active_purp or self._is_batch_locally_muted(batch):
+                continue
+            if self._is_batch_translucent(batch) or self._is_batch_mtlx_gbuf(batch):
+                continue
+            if batch.prim_path in self._deforming_mesh_paths:
+                continue
+            if mega_active and idx in mega_set and idx not in mega_excl:
+                continue
+            im = getattr(batch, "instance_matrices", None)
+            if im is None or len(im) == 0:
+                continue
+            if batch.vertices is None or len(batch.vertices) == 0:
+                continue
+            is_cut = bool(getattr(batch, "alpha_cutout", False) or getattr(batch, "opacity_tex_path", None))
+            mid = int(mat_ids[idx]) if idx < len(mat_ids) else 0
+            bid = int(bucket_ids[idx]) if idx < len(bucket_ids) else 0
+            grouped.setdefault((is_cut, bid), []).append(("batch", id(batch), batch, mid, frozenset((int(idx),))))
+
+        for sg in (self._static_group_list or ()):
+            if sg.vertex_count <= 0 or sg.instance_matrices is None or len(sg.instance_matrices) == 0:
+                continue
+            grouped.setdefault((bool(sg.is_cutout), int(sg.bucket_id)), []).append(
+                ("sg", sg.cull_key, sg, int(sg.mat_id), frozenset(sg.member_indices))
+            )
+
+        max_packed_verts = 8_000_000
+        for bkey, items in grouped.items():
+            if len(items) < 4:
+                continue
+            est_verts = 0
+            valid_items = []
+            for kind, key_id, obj, mid, mem_idxs in items:
+                if kind == "batch":
+                    vc = int(len(obj.vertices))
+                    pos = np.asarray(obj.vertices, dtype=np.float32)
+                    sn = np.asarray(obj.smooth_normals, dtype=np.float32)
+                    fn = np.asarray(obj.flat_normals, dtype=np.float32)
+                    uv = np.asarray(obj.uvs, dtype=np.float32)
+                    tan_raw = np.asarray(obj.tangents, dtype=np.float32)
+                    if tan_raw.ndim == 2 and tan_raw.shape[1] == 4:
+                        tan4 = tan_raw
+                    else:
+                        t_signs = (
+                            np.asarray(obj.tangent_signs, dtype=np.float32).reshape(-1, 1)
+                            if getattr(obj, "tangent_signs", None) is not None and len(obj.tangent_signs) == vc
+                            else np.ones((vc, 1), dtype=np.float32)
+                        )
+                        tan4 = np.hstack([tan_raw[:, :3], t_signs]).astype(np.float32)
+                    b_cols = getattr(obj, "colors", None)
+                    col = np.asarray(b_cols, dtype=np.float32) if (b_cols is not None and len(b_cols) == vc) else np.ones((vc, 3), dtype=np.float32)
+                    mats = np.asarray(obj.instance_matrices, dtype=np.float32).reshape(-1, 4, 4)
+                    pm_src = getattr(obj, "prev_instance_matrices", None)
+                    pmats = np.asarray(pm_src, dtype=np.float32).reshape(-1, 4, 4) if (pm_src is not None and len(pm_src) == len(mats)) else mats
+                else:
+                    if not mem_idxs:
+                        continue
+                    rep_b = self.batches[next(iter(mem_idxs))]
+                    vc = int(len(rep_b.vertices))
+                    if vc <= 0:
+                        continue
+                    pos = np.asarray(rep_b.vertices, dtype=np.float32)
+                    sn = np.asarray(rep_b.smooth_normals, dtype=np.float32)
+                    fn = np.asarray(rep_b.flat_normals, dtype=np.float32)
+                    uv = np.asarray(rep_b.uvs, dtype=np.float32)
+                    tan_raw = np.asarray(rep_b.tangents, dtype=np.float32)
+                    if tan_raw.ndim == 2 and tan_raw.shape[1] == 4:
+                        tan4 = tan_raw
+                    else:
+                        t_signs = (
+                            np.asarray(rep_b.tangent_signs, dtype=np.float32).reshape(-1, 1)
+                            if getattr(rep_b, "tangent_signs", None) is not None and len(rep_b.tangent_signs) == vc
+                            else np.ones((vc, 1), dtype=np.float32)
+                        )
+                        tan4 = np.hstack([tan_raw[:, :3], t_signs]).astype(np.float32)
+                    b_cols = getattr(rep_b, "colors", None)
+                    col = np.asarray(b_cols, dtype=np.float32) if (b_cols is not None and len(b_cols) == vc) else np.ones((vc, 3), dtype=np.float32)
+                    mats = np.asarray(obj.instance_matrices, dtype=np.float32).reshape(-1, 4, 4)
+                    pm_src = getattr(obj, "prev_instance_matrices", None)
+                    pmats = np.asarray(pm_src, dtype=np.float32).reshape(-1, 4, 4) if (pm_src is not None and len(pm_src) == len(mats)) else mats
+                if est_verts + vc > max_packed_verts:
+                    continue
+                est_verts += vc
+                lmin = obj.local_bbox_min
+                lmax = obj.local_bbox_max
+                ce = getattr(obj, "local_center_ext", None)
+                if ce is None:
+                    ce = (
+                        0.5 * (float(lmin[0]) + float(lmax[0])),
+                        0.5 * (float(lmin[1]) + float(lmax[1])),
+                        0.5 * (float(lmin[2]) + float(lmax[2])),
+                        0.5 * (float(lmax[0]) - float(lmin[0])),
+                        0.5 * (float(lmax[1]) - float(lmin[1])),
+                        0.5 * (float(lmax[2]) - float(lmin[2])),
+                    )
+                valid_items.append((kind, key_id, mem_idxs, pos, sn, fn, uv, tan4, col, mid, vc, mats, pmats, ce))
+
+            if len(valid_items) < 4:
+                continue
+
+            try:
+                pos_l, sn_l, fn_l, uv_l, tan_l, col_l, mid_l = [], [], [], [], [], [], []
+                mats_l, pmats_l, it_l, task_specs, member_idx_sets = [], [], [], [], []
+                v_cursor = 0
+                i_cursor = 0
+                for cmd_i, (kind, key_id, mem_idxs, pos, sn, fn, uv, tan4, col, mid, vc, mats, pmats, (cx, cy, cz, ex, ey, ez)) in enumerate(valid_items):
+                    n_i = int(len(mats))
+                    pos_l.append(pos)
+                    sn_l.append(sn)
+                    fn_l.append(fn)
+                    uv_l.append(uv)
+                    tan_l.append(tan4)
+                    col_l.append(col)
+                    mid_l.append(np.full((vc,), mid, dtype=np.uint32))
+                    mats_l.append(mats)
+                    pmats_l.append(pmats)
+                    it_l.append(np.full((n_i,), cmd_i, dtype=np.uint32))
+                    task_specs.append({
+                        "vert_count": vc,
+                        "first": v_cursor,
+                        "src_off": i_cursor,
+                        "dst_base": i_cursor,
+                        "n_inst": n_i,
+                        "cx": cx,
+                        "cy": cy,
+                        "cz": cz,
+                        "ex": ex,
+                        "ey": ey,
+                        "ez": ez,
+                    })
+                    member_idx_sets.append(mem_idxs)
+                    v_cursor += vc
+                    i_cursor += n_i
+
+                cull_key = ("inst_mega", bkey[0], bkey[1])
+                cull_entry = self._gl_culler.create_packed_bucket(
+                    cull_key,
+                    np.concatenate(mats_l, axis=0),
+                    np.concatenate(pmats_l, axis=0),
+                    task_specs,
+                    np.concatenate(it_l),
+                )
+                if cull_entry is None:
+                    continue
+
+                vbo_pos = GPUMeshBuffers._upload_vbo(np.vstack(pos_l))
+                vbo_sn = GPUMeshBuffers._upload_vbo(np.vstack(sn_l))
+                vbo_fn = GPUMeshBuffers._upload_vbo(np.vstack(fn_l))
+                vbo_uv = GPUMeshBuffers._upload_vbo(np.vstack(uv_l))
+                vbo_tan = GPUMeshBuffers._upload_vbo(np.vstack(tan_l))
+                vbo_col = GPUMeshBuffers._upload_vbo(np.vstack(col_l))
+                mid_arr = np.ascontiguousarray(np.concatenate(mid_l), dtype=np.uint32)
+                vbo_mid = int(GL.glGenBuffers(1))
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo_mid)
+                GL.glBufferData(GL.GL_ARRAY_BUFFER, mid_arr.nbytes, mid_arr, GL.GL_STATIC_DRAW)
+                vbos = [vbo_pos, vbo_sn, vbo_fn, vbo_uv, vbo_tan, vbo_col, vbo_mid]
+
+                dst_vbo = int(cull_entry["dst_vbo"])
+                dst_prev_vbo = int(cull_entry["dst_prev_vbo"])
+                vaos = []
+                for norm_vbo in (vbo_sn, vbo_fn):
+                    vao = int(GL.glGenVertexArrays(1))
+                    GL.glBindVertexArray(vao)
+                    for loc, vbo, comps in (
+                        (0, vbo_pos, 3),
+                        (1, norm_vbo, 3),
+                        (2, vbo_uv, 2),
+                        (3, vbo_tan, 4),
+                        (4, vbo_col, 3),
+                    ):
+                        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
+                        GL.glEnableVertexAttribArray(loc)
+                        GL.glVertexAttribPointer(loc, comps, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
+                    GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo_mid)
+                    GL.glEnableVertexAttribArray(14)
+                    GL.glVertexAttribIPointer(14, 1, GL.GL_UNSIGNED_INT, 0, None)
+                    for base_loc, mat_vbo in ((5, dst_vbo), (10, dst_prev_vbo)):
+                        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, mat_vbo)
+                        for col_i in range(4):
+                            aloc = base_loc + col_i
+                            GL.glEnableVertexAttribArray(aloc)
+                            GL.glVertexAttribPointer(aloc, 4, GL.GL_FLOAT, GL.GL_FALSE, 64, ctypes.c_void_p(col_i * 16))
+                            GL.glVertexAttribDivisor(aloc, 1)
+                    vaos.append(vao)
+                GL.glBindVertexArray(0)
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+
+                self._inst_mega_buckets[bkey] = {
+                    "cull_key": cull_key,
+                    "vao_smooth": vaos[0],
+                    "vao_flat": vaos[1],
+                    "vbos": vbos,
+                    "cmd_buf": int(cull_entry["cmd_buf"]),
+                    "n_cmds": len(valid_items),
+                    "member_idx_sets": member_idx_sets,
+                }
+                for kind, key_id, *_ in valid_items:
+                    if kind == "batch":
+                        self._inst_mega_member_batches.add(key_id)
+                    else:
+                        self._inst_mega_member_sgs.add(key_id)
+            except Exception as exc:
+                _LOGGER.debug("InstancedMegaBucket build failed on %s: %s", bkey, exc)
 
     def _draw_indirect_instance_entry(
         self,
@@ -3642,7 +3939,10 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         mtlx_ctx_token = _current_gl_ctx_id() or id(self)
 
         self._ensure_persistent_static_groups(mega_active, mega_set, mega_excl)
+        self._ensure_inst_mega_buckets(mega_active, mega_set, mega_excl)
         sg_member_set = self._static_group_member_set
+        inst_mega_batch_set = self._inst_mega_member_batches
+        inst_mega_sg_set = self._inst_mega_member_sgs
 
         selected_indices_set: Set[int] = set()
         for idx, (batch, is_sel) in zip(visible_indices_list, visible_batches):
@@ -3691,6 +3991,8 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
                 continue
             if idx in sg_member_set:
                 continue
+            if id(batch) in inst_mega_batch_set:
+                continue
             target = cutout_buckets if is_cut else opaque_buckets
             target.setdefault(bid, []).append((idx, batch, mid))
 
@@ -3701,6 +4003,8 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         base_min_px = float(getattr(self, "screen_size_cull_px", 2.5)) if cull_enabled else 0.0
         eff_min_px = (max(base_min_px, 6.0) if interactive_nav else base_min_px) if cull_enabled else 0.0
         for _, (batch, is_sel) in zip(visible_indices_list, visible_batches):
+            if id(batch) in inst_mega_batch_set:
+                continue
             im = getattr(batch, "instance_matrices", None)
             if im is not None and len(im) > 0:
                 gb = self._ensure_batch_gpu_buffers(batch)
@@ -3711,12 +4015,32 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             sg_mask = batch_frustum_cull(frustum_planes, self._static_group_bbox_mins, self._static_group_bbox_maxs)
             for sg_idx in np.flatnonzero(sg_mask):
                 sg = self._static_group_list[int(sg_idx)]
+                if sg.cull_key in inst_mega_sg_set:
+                    continue
                 tgt_sg = static_cutout_buckets if sg.is_cutout else static_opaque_buckets
                 tgt_sg.setdefault(sg.bucket_id, []).append(sg)
                 has_sel_member = bool(selected_indices_set and not sg.member_indices.isdisjoint(selected_indices_set))
                 cull_tasks.append(
                     (sg, sg.cull_key, sg.vertex_count, sg.rev_token, 0.0 if has_sel_member else eff_min_px)
                 )
+
+        if self._inst_mega_buckets:
+            proj_y = abs(float(proj_m4[1, 1]))
+            ortho_flag = is_ortho_projection(proj_m4)
+            packed_min_px: Dict[Any, Tuple[float, ...]] = {}
+            for _, pack in self._inst_mega_buckets.items():
+                packed_min_px[pack["cull_key"]] = tuple(
+                    (0.0 if (selected_indices_set and not ms.isdisjoint(selected_indices_set)) else eff_min_px)
+                    for ms in pack["member_idx_sets"]
+                )
+            self._gl_culler.dispatch_packed_cull_buckets(
+                packed_min_px,
+                frustum_planes,
+                view_arr=view_arr,
+                proj_y=proj_y,
+                vp_h=float(vp_h),
+                is_ortho=ortho_flag,
+            )
 
         if cull_tasks:
             proj_y = abs(float(proj_m4[1, 1]))
@@ -3835,6 +4159,59 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         mega_untex_mdi_calls = 0
         mega_tex_op_mdi_calls = 0
         mega_tex_cut_mdi_calls = 0
+        inst_mega_op_mdi_calls = 0
+        inst_mega_cut_mdi_calls = 0
+
+        def _emit_inst_mega_buckets(sh, is_cut_flag: bool) -> int:
+            if not self._inst_mega_buckets:
+                return 0
+            calls = 0
+            for (b_cut, bid), pack in self._inst_mega_buckets.items():
+                if bool(b_cut) != bool(is_cut_flag):
+                    continue
+                vao = pack["vao_flat"] if is_flat else pack["vao_smooth"]
+                if not vao:
+                    continue
+                tex_arr_id = int(tex_arrays[bid]) if (bid < len(tex_arrays) and self.show_textures) else 0
+                norm_arr_id = int(norm_arrays[bid]) if (bid < len(norm_arrays) and self.show_textures) else 0
+                scalar_arr_id = int(scalar_arrays[bid]) if (bid < len(scalar_arrays) and self.show_textures) else 0
+                if tex_arr_id:
+                    GL.glActiveTexture(GL.GL_TEXTURE0)
+                    GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, tex_arr_id)
+                    GL.glUniform1i(sh.loc_has_tex_array, 1)
+                else:
+                    GL.glUniform1i(sh.loc_has_tex_array, 0)
+                if getattr(sh, "loc_has_norm_array", -1) != -1:
+                    if norm_arr_id:
+                        GL.glActiveTexture(GL.GL_TEXTURE6)
+                        GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, norm_arr_id)
+                        GL.glUniform1i(sh.loc_has_norm_array, 1)
+                    else:
+                        GL.glUniform1i(sh.loc_has_norm_array, 0)
+                if getattr(sh, "loc_has_scalar_array", -1) != -1:
+                    if scalar_arr_id:
+                        GL.glActiveTexture(GL.GL_TEXTURE7)
+                        GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, scalar_arr_id)
+                        GL.glUniform1i(sh.loc_has_scalar_array, 1)
+                    else:
+                        GL.glUniform1i(sh.loc_has_scalar_array, 0)
+                GL.glBindVertexArray(vao)
+                GL.glUniform1i(sh.loc_use_instancing, 1)
+                if sh.loc_use_prev_instancing != -1:
+                    GL.glUniform1i(sh.loc_use_prev_instancing, 1)
+                if sh.loc_use_prev_pos != -1:
+                    GL.glUniform1i(sh.loc_use_prev_pos, 0)
+                GL.glUniform1i(sh.loc_use_vertex_mat_id, 1)
+                if sh.loc_pick_id != -1:
+                    GL.glUniform1ui(sh.loc_pick_id, 0)
+                GL.glBindBuffer(GL.GL_DRAW_INDIRECT_BUFFER, pack["cmd_buf"])
+                GL.glMultiDrawArraysIndirect(GL.GL_TRIANGLES, ctypes.c_void_p(0), int(pack["n_cmds"]), 16)
+                GL.glBindBuffer(GL.GL_DRAW_INDIRECT_BUFFER, 0)
+                calls += 1
+            if calls > 0:
+                GL.glBindVertexArray(0)
+                GL.glUniform1i(sh.loc_use_vertex_mat_id, 0)
+            return calls
 
         # 1a. Solid Opaque Pass (NO discard -> Hardware Early-Z)
         sh_op = self.gbuf_opaque_shader
@@ -3853,6 +4230,7 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
                     mega_tex_op_mdi_calls += _emit_mega_bucket_mdi(
                         sh_op, mega_vao, b_inds, b_firsts, b_counts, tex_arr_id, norm_arr_id, scalar_arr_id
                     )
+        inst_mega_op_mdi_calls += _emit_inst_mega_buckets(sh_op, False)
         op_inst, op_dir = self._draw_gbuffer_bucket_pass(
             sh_op,
             opaque_buckets,
@@ -3864,7 +4242,8 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
 
         # 1b. Alpha Cutout Pass (separate shader with discard)
         cut_inst, cut_dir = 0, 0
-        if cutout_buckets or static_cutout_buckets or (mega_active and self._mega_tex_cutout_buckets):
+        has_inst_mega_cut = any(b_cut for (b_cut, _) in self._inst_mega_buckets)
+        if cutout_buckets or static_cutout_buckets or has_inst_mega_cut or (mega_active and self._mega_tex_cutout_buckets):
             sh_cut = self.gbuf_cutout_shader
             _bind_gbuf_common(sh_cut)
             if mega_active and self._mega_tex_cutout_buckets:
@@ -3877,6 +4256,7 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
                         mega_tex_cut_mdi_calls += _emit_mega_bucket_mdi(
                             sh_cut, mega_vao, b_inds, b_firsts, b_counts, tex_arr_id, norm_arr_id, scalar_arr_id
                         )
+            inst_mega_cut_mdi_calls += _emit_inst_mega_buckets(sh_cut, True)
             cut_inst, cut_dir = self._draw_gbuffer_bucket_pass(
                 sh_cut,
                 cutout_buckets,
@@ -3906,7 +4286,9 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             "mega_untex_mdi_calls": int(mega_untex_mdi_calls),
             "mega_tex_opaque_mdi_calls": int(mega_tex_op_mdi_calls),
             "mega_tex_cutout_mdi_calls": int(mega_tex_cut_mdi_calls),
-            "instanced_calls": int(op_inst + cut_inst + mtlx_inst),
+            "inst_mega_opaque_mdi_calls": int(inst_mega_op_mdi_calls),
+            "inst_mega_cutout_mdi_calls": int(inst_mega_cut_mdi_calls),
+            "instanced_calls": int(op_inst + cut_inst + mtlx_inst + inst_mega_op_mdi_calls + inst_mega_cut_mdi_calls),
             "direct_calls": int(op_dir + cut_dir + mtlx_dir),
             "mtlx_instanced_calls": int(mtlx_inst),
             "mtlx_direct_calls": int(mtlx_dir),
@@ -3915,6 +4297,8 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
                 mega_untex_mdi_calls
                 + mega_tex_op_mdi_calls
                 + mega_tex_cut_mdi_calls
+                + inst_mega_op_mdi_calls
+                + inst_mega_cut_mdi_calls
                 + op_inst
                 + cut_inst
                 + op_dir
@@ -3945,7 +4329,14 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             GL.glUniformMatrix4fv(ssh.loc_proj, 1, GL.GL_FALSE, proj_arr)
             GL.glUniformMatrix4fv(ssh.loc_proj_unjittered, 1, GL.GL_FALSE, proj_arr_unj)
             GL.glUniformMatrix4fv(ssh.loc_prev_proj_unjittered, 1, GL.GL_FALSE, prev_proj_arr)
-            dome_tex_id = TextureManager.get_texture(self.dome_texture_path) if self.dome_texture_path else 0
+            if self.dome_texture_path:
+                dome_tex_id = (
+                    TextureManager.peek_texture(self.dome_texture_path)
+                    if getattr(self, "_defer_uncached_dome_ibl", False)
+                    else TextureManager.get_texture(self.dome_texture_path)
+                )
+            else:
+                dome_tex_id = 0
             if dome_tex_id:
                 GL.glActiveTexture(GL.GL_TEXTURE0)
                 GL.glBindTexture(GL.GL_TEXTURE_2D, dome_tex_id)
@@ -5725,7 +6116,14 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         if not self.sky_shader.is_valid:
             return
 
-        tex_id = TextureManager.get_texture(self.dome_texture_path) if self.dome_texture_path else None
+        if self.dome_texture_path:
+            tex_id = (
+                TextureManager.peek_texture(self.dome_texture_path)
+                if getattr(self, "_defer_uncached_dome_ibl", False)
+                else TextureManager.get_texture(self.dome_texture_path)
+            )
+        else:
+            tex_id = None
 
         GL.glDepthMask(GL.GL_FALSE)
         GL.glDisable(GL.GL_DEPTH_TEST)
@@ -6218,8 +6616,27 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
 
         return True
 
+    def invalidate_inst_mega_buckets(self):
+        """Queues old instanced MultiDrawIndirect VAOs/VBOs for GL deletion and frees packed culler SSBOs."""
+        vaos = []
+        vbos = []
+        for pack in self._inst_mega_buckets.values():
+            for vn in ("vao_smooth", "vao_flat"):
+                v = int(pack.get(vn, 0) or 0)
+                if v:
+                    vaos.append(v)
+            vbos.extend(int(b) for b in (pack.get("vbos") or ()) if b)
+        if vaos or vbos:
+            self._pending_mega_deletes.append((vaos, vbos))
+        self._inst_mega_buckets.clear()
+        self._inst_mega_sig = None
+        self._inst_mega_member_batches.clear()
+        self._inst_mega_member_sgs.clear()
+        self._gl_culler.clear_packed()
+
     def invalidate_mega_vbo(self):
         """Queues old Mega-VBO/VAO handles for GL deletion and forces re-bake on next render."""
+        self.invalidate_inst_mega_buckets()
         vaos = [
             v for v in (
                 self._mega_vao_smooth,

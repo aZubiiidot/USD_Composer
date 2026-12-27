@@ -36,14 +36,15 @@ jobs:
       - name: Install OpenUSD build script prerequisites
         run: python -m pip install --upgrade pip PyOpenGL Jinja2
 
-      - name: Cache OpenUSD + MaterialX SDK
+      - name: Restore OpenUSD + MaterialX SDK cache
         id: cache-openusd
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: third_party/OpenUSD-SDK
           key: openusd-${{ runner.os }}-${{ github.event.inputs.openusd_tag || 'v26.11' }}-py311-mtlx-noimg-v1
 
       - name: Clone & build OpenUSD with MaterialX
+        id: build-openusd
         if: steps.cache-openusd.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
@@ -57,6 +58,13 @@ jobs:
             --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --no-usdview --build-shared --build-variant release `
             $outUsd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save OpenUSD + MaterialX SDK cache
+        if: ${{ !cancelled() && steps.cache-openusd.outputs.cache-hit != 'true' && steps.build-openusd.outcome == 'success' }}
+        uses: actions/cache/save@v5
+        with:
+          path: third_party/OpenUSD-SDK
+          key: openusd-${{ runner.os }}-${{ github.event.inputs.openusd_tag || 'v26.11' }}-py311-mtlx-noimg-v1
 
       - name: Fetch MDL SDK & build NVIDIA usd-mdl with patch
         shell: pwsh
@@ -76,18 +84,28 @@ jobs:
           Pop-Location
           if ($applyRc -ne 0) { exit $applyRc }
 
-          $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path
+          $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path.Replace('\', '/')
+          $tbbDir = "$outUsd/lib/cmake/TBB"
+          $mtlxDir = "$outUsd/lib/cmake/MaterialX"
+          if (-not (Test-Path -LiteralPath "$tbbDir/TBBConfig.cmake")) {
+            throw "TBBConfig.cmake not found under $tbbDir"
+          }
           New-Item -ItemType Directory -Path "third_party/usd-mdl" -Force | Out-Null
-          $outMdlPlug = (Resolve-Path "third_party/usd-mdl").Path
+          $outMdlPlug = (Resolve-Path "third_party/usd-mdl").Path.Replace('\', '/')
           cmake -S "$work/usd-mdl" -B "$work/usd-mdl-build" -A x64 `
-            "-Dpxr_DIR=$outUsd" "-DMDL_SDK_DIR=$mdlDir" "-DCMAKE_INSTALL_PREFIX=$outMdlPlug"
+            "-DCMAKE_PREFIX_PATH=$outUsd;$outUsd/lib/cmake" `
+            "-Dpxr_DIR=$outUsd" `
+            "-DTBB_DIR=$tbbDir" `
+            "-DMaterialX_DIR=$mtlxDir" `
+            "-DMDL_SDK_DIR=$($mdlDir.Replace('\', '/'))" `
+            "-DCMAKE_INSTALL_PREFIX=$outMdlPlug"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build "$work/usd-mdl-build" --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --install "$work/usd-mdl-build" --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Make pxrConfig.cmake relocatable & package ZIP + SHA-256
+      - name: Make pxrConfig.cmake & pxrTargets.cmake relocatable and package ZIP + SHA-256
         shell: pwsh
         run: |
           $pxrCfg = "third_party/OpenUSD-SDK/pxrConfig.cmake"
@@ -95,8 +113,27 @@ jobs:
             $txt = Get-Content -LiteralPath $pxrCfg -Raw
             $txt = [regex]::Replace($txt, '\[\[[^\]]*python\.exe\]\]', '[[]]')
             $txt = [regex]::Replace($txt, '\[\[[^\]]*python311\.lib\]\]', '[[]]')
-            $txt = [regex]::Replace($txt, '\[\[[^\]]*Include\]\]', '[[]]')
+            $txt = [regex]::Replace($txt, '(?i)\[\[[^\]]*[\\/]include\]\]', '[[]]')
+            $txt = [regex]::Replace($txt, '(?i)\[\[[^\]]*[/\\]lib[/\\]cmake[/\\]MaterialX\]\]', { param($m) '[[${PXR_CMAKE_DIR}/lib/cmake/MaterialX]]' })
+            $txt = [regex]::Replace($txt, '(?i)"[A-Za-z]:[/\\][^"]*[/\\]include"', { param($m) '"${PXR_CMAKE_DIR}/include"' })
+            if ($txt -notmatch 'TBB_DIR' -and $txt -match 'find_dependency\(TBB') {
+              $txt = $txt.Replace('find_dependency(TBB', 'if (NOT DEFINED TBB_DIR AND EXISTS "${PXR_CMAKE_DIR}/lib/cmake/TBB/TBBConfig.cmake")' + "`n        set(TBB_DIR " + '"${PXR_CMAKE_DIR}/lib/cmake/TBB")' + "`n    endif()`n    find_dependency(TBB")
+            }
             Set-Content -LiteralPath $pxrCfg -Value $txt -Encoding UTF8
+          }
+          $pxrTargets = "third_party/OpenUSD-SDK/cmake/pxrTargets.cmake"
+          if (Test-Path -LiteralPath $pxrTargets) {
+            $t = Get-Content -LiteralPath $pxrTargets -Raw
+            $t = [regex]::Replace($t, ';[A-Za-z]:[/\\][^";]*(?i:include[^";]*)', { param($m) ';${Python3_INCLUDE_DIRS}' })
+            $t = [regex]::Replace($t, 'INTERFACE_SYSTEM_INCLUDE_DIRECTORIES\s+"[A-Za-z]:[/\\][^"]+"', { param($m) 'INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${Python3_INCLUDE_DIRS}"' })
+            Set-Content -LiteralPath $pxrTargets -Value $t -Encoding UTF8
+          }
+          $leaks = Get-ChildItem -Path "third_party/OpenUSD-SDK", "third_party/usd-mdl" -Recurse -Filter "*.cmake" |
+            Select-String -Pattern '(?<![A-Za-z0-9_])[A-Za-z]:[/\\]' |
+            Where-Object { $_.Line -notmatch '^\s*#' }
+          if ($leaks) {
+            $leaks | ForEach-Object { Write-Error "$($_.Filename):$($_.LineNumber): $($_.Line)" }
+            throw "Absolute drive paths remain in packaged CMake config files!"
           }
           $pkgDir = "$env:RUNNER_TEMP\sdk_pkg"
           New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null

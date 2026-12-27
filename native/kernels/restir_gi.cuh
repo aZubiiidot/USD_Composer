@@ -10,9 +10,8 @@ static constexpr float RESTIR_GI_MAX_M = 12.0f;
 __forceinline__ __device__ ReSTIRGIReservoir gi_make_empty() {
     ReSTIRGIReservoir r;
     r.x_s_valid = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    r.n_s_lum = make_float4(0.0f, 1.0f, 0.0f, 0.0f);
-    r.rad_wsum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     r.state = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    r.n_rad_wsum = make_uint4(pack_oct_snorm16(make_float3(0.0f, 1.0f, 0.0f)), 0u, 0u, 0u);
     return r;
 }
 
@@ -58,7 +57,7 @@ __forceinline__ __device__ float gi_eval_target_and_contrib(
         out_contrib = make_float3(0.0f, 0.0f, 0.0f);
         return 0.0f;
     }
-    float3 P = make_float3(surf.p_rough.x, surf.p_rough.y, surf.p_rough.z);
+    float3 P = surf_P(surf);
     float3 to_s = make_float3(r.x_s_valid.x - P.x, r.x_s_valid.y - P.y, r.x_s_valid.z - P.z);
     float d2 = di_dot3(to_s, to_s);
     if (!isfinite(d2) || d2 < 1e-6f) {
@@ -72,7 +71,7 @@ __forceinline__ __device__ float gi_eval_target_and_contrib(
     out_L = make_float3(to_s.x * inv_d, to_s.y * inv_d, to_s.z * inv_d);
 
     float3 bsdf_cos = di_eval_brdf_cos(surf, V, out_L, enable_diff, enable_spec);
-    float3 L_s = safe_vec3_di(make_float3(r.rad_wsum.x, r.rad_wsum.y, r.rad_wsum.z));
+    float3 L_s = safe_vec3_di(gi_get_rad(r));
     out_contrib = safe_vec3_di(make_float3(bsdf_cos.x * L_s.x, bsdf_cos.y * L_s.y, bsdf_cos.z * L_s.z));
     float lum = di_lum(out_contrib);
     return (isfinite(lum) && lum > 0.0f) ? lum : 0.0f;
@@ -89,15 +88,14 @@ __forceinline__ __device__ bool gi_update_reservoir(
         res.state.z += fmaxf(cand_m, 0.0f);
         return false;
     }
-    res.rad_wsum.w += weight;
+    float wsum = gi_add_wsum(res, weight);
     res.state.z += cand_m;
-    float prob = weight / fmaxf(res.rad_wsum.w, 1e-12f);
+    float prob = weight / fmaxf(wsum, 1e-12f);
     if (rand_u < prob) {
         res.x_s_valid = cand.x_s_valid;
-        res.n_s_lum = cand.n_s_lum;
-        res.rad_wsum.x = cand.rad_wsum.x;
-        res.rad_wsum.y = cand.rad_wsum.y;
-        res.rad_wsum.z = cand.rad_wsum.z;
+        res.n_rad_wsum.x = cand.n_rad_wsum.x;
+        res.n_rad_wsum.y = cand.n_rad_wsum.y;
+        res.n_rad_wsum.z = cand.n_rad_wsum.z;
         res.state.y = cand.state.y;
         res.state.w = cand.state.w;
         return true;
@@ -108,7 +106,8 @@ __forceinline__ __device__ bool gi_update_reservoir(
 __forceinline__ __device__ void gi_finalize_reservoir(ReSTIRGIReservoir& res, float target_p) {
     res.state.y = (isfinite(target_p) && target_p > 0.0f) ? target_p : 0.0f;
     float denom = res.state.y * fmaxf(res.state.z, 1.0f);
-    float w_out = (res.state.y > 1e-8f && isfinite(res.rad_wsum.w)) ? (res.rad_wsum.w / fmaxf(denom, 1e-12f)) : 0.0f;
+    float wsum = gi_get_wsum(res);
+    float w_out = (res.state.y > 1e-8f && isfinite(wsum)) ? (wsum / fmaxf(denom, 1e-12f)) : 0.0f;
     res.state.x = (isfinite(w_out) && w_out > 0.0f) ? fminf(w_out, 250.0f) : 0.0f;
 }
 

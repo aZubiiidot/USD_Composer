@@ -126,9 +126,13 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
             if self.vram_residency_mode not in ("exclusive", "keep_both"):
                 self.vram_residency_mode = "exclusive"
             self.renderer.vram_residency_mode = self.vram_residency_mode
+            self.keep_lod_for_rtx: bool = bool(_prefs.get("viewport.keep_lod_for_rtx", False))
+            self._rtx_keep_lod_by_guard: bool = False
             _prefs.add_listener(self._on_preferences_changed)
         except Exception:
             self.vram_residency_mode = "exclusive"
+            self.keep_lod_for_rtx: bool = False
+            self._rtx_keep_lod_by_guard: bool = False
         self._delta_tracker = StageDeltaTracker()
         self.pathtracer = GPUPathTracer()
         self.render_engine: str = "OpenGL"  # "OpenGL" | "RTX"
@@ -194,6 +198,10 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
         )
         self.color_mgr.add_listener(self._on_ocio_rules_applied)
         self._setup_overlay_ui()
+        from usd_composer.renderer.ibl_async import AsyncDomeIblCoordinator
+        self.async_dome_ibl: bool = True
+        self.async_dome_min_bytes: int = 262_144
+        self._ibl_coordinator = AsyncDomeIblCoordinator(self)
         self._hud_2d_overlay = _Viewport2DOverlayWidget(self)
         self._hud_2d_overlay.setGeometry(0, 0, self.width(), self.height())
         self._hud_2d_overlay.lower()
@@ -333,6 +341,12 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
             self._delta_tracker.detach()
         except Exception as _exc:
             _LOGGER.debug("_delta_tracker.detach failed: %s", _exc)
+        try:
+            coord = getattr(self, "_ibl_coordinator", None)
+            if coord is not None:
+                coord.cancel_all()
+        except Exception as _exc:
+            _LOGGER.debug("IBL coordinator cancel failed: %s", _exc)
 
         from PySide6.QtGui import QOpenGLContext
         ctx = self.context()
@@ -484,6 +498,7 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                 self._delta_tracker.attach(self.stage)
             except Exception as _exc:
                 _LOGGER.debug("_delta_tracker.attach failed in initializeGL: %s", _exc)
+        self._sync_or_schedule_dome_ibl()
         try:
             self.color_mgr.remove_listener(self._on_ocio_rules_applied)
             self.color_mgr.add_listener(self._on_ocio_rules_applied)
@@ -540,6 +555,8 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
         width = max(1, int(self.width() * dpr))
         height = max(1, int(self.height() * dpr))
         aspect = float(width) / float(height)
+        if self.renderer is not None:
+            self.renderer._last_vp_size = (width, height)
 
         default_fbo = self.defaultFramebufferObject()
         is_rtx_now = (self.render_engine == "RTX")
@@ -583,6 +600,7 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
             self.render_engine == "RTX"
             and not (self._playback_active and int(getattr(self.pathtracer, "_num_tris", 0)) > 100000)
         )
+        self._sync_or_schedule_dome_ibl()
         sel_paths = self.selected_prim_paths if self.selected_prim_paths else self.selected_prim_path
         draw_mode_now = self.draw_mode_combo.currentText()
 
@@ -711,7 +729,8 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                         default_fbo=frame_fbo,
                     )
                 if more_samples:
-                    next_ms = 1 if not bvh_building_now else 25
+                    frame_ms = (time.perf_counter() - t_frame_start) * 1000.0
+                    next_ms = max(16, min(120, int(frame_ms * 0.25))) if not bvh_building_now else 25
                     self._pt_progressive_timer.setInterval(next_ms)
                     if not self._pt_progressive_timer.isActive():
                         self._pt_progressive_timer.start()
@@ -864,6 +883,7 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
         self._scene_dirty = False
         self.renderer.auto_subdiv_active = self.render_engine == "RTX"
         rebuilt = False
+        light_only_adopted = False
         if prev_stage is stage and stage is not None and self.renderer.batches:
             bits, _ = self._delta_tracker.consume()
             if bits == DirtyBits.NONE:
@@ -884,6 +904,14 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                 rebuilt = self.renderer.refresh_transforms_from_stage(self.stage, self.current_time)
             if rebuilt and hasattr(self.renderer, "refresh_lights_from_stage"):
                 self.renderer.refresh_lights_from_stage(self.stage, self.current_time)
+        elif (
+            prev_stage is not None
+            and self.stage is not None
+            and (self.renderer.batches or getattr(self.renderer, "_last_stage", None) is prev_stage)
+            and hasattr(self.renderer, "try_adopt_light_only_stage")
+        ):
+            rebuilt = self.renderer.try_adopt_light_only_stage(prev_stage, self.stage, self.current_time)
+            light_only_adopted = bool(rebuilt)
         if not rebuilt:
             self.renderer.rebuild_from_stage(self.stage, self.current_time)
             if hasattr(self.renderer, "reset_taa_history"):
@@ -941,6 +969,7 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
             prev_stage is not stage
             and self.stage is not None
             and not transform_only
+            and not light_only_adopted
             and not getattr(self, "_camera_user_modified", False)
             and not self.camera.active_camera_path
             and self._is_camera_at_factory_default()
@@ -949,8 +978,76 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
             self.focus_selection()
         if self.selected_prim_path:
             self._sync_gizmo_from_stage()
+        self._sync_or_schedule_dome_ibl()
         self._update_hud()
         self.update()
+
+    def cancel_pending_ibl(self) -> None:
+        coord = getattr(self, "_ibl_coordinator", None)
+        if coord is not None:
+            coord.cancel_all()
+        if hasattr(self, "renderer") and self.renderer is not None:
+            self.renderer._defer_uncached_dome_ibl = False
+
+    def wait_for_pending_ibl(self, timeout_ms: int = 5000) -> bool:
+        coord = getattr(self, "_ibl_coordinator", None)
+        if coord is not None:
+            return coord.wait_for_pending(timeout_ms=timeout_ms)
+        return True
+
+    def _sync_or_schedule_dome_ibl(self) -> None:
+        if getattr(self, "_gl_cleaned", False):
+            return
+        r = getattr(self, "renderer", None)
+        coord = getattr(self, "_ibl_coordinator", None)
+        if r is None:
+            return
+        dome_path = getattr(r, "dome_texture_path", None)
+        dome_active = bool(
+            getattr(r, "has_dome_light", False)
+            and dome_path
+            and float(getattr(r, "dome_intensity", 0.0)) > 1e-6
+            and not (hasattr(r, "_is_prim_locally_muted") and r._is_prim_locally_muted(getattr(r, "dome_prim_path", None)))
+        )
+        if not dome_active or not os.path.exists(str(dome_path)):
+            if coord is not None:
+                coord.cancel_all()
+            r._defer_uncached_dome_ibl = False
+            return
+
+        from usd_composer.renderer.textures import TextureManager
+
+        fmt = int(getattr(r, "dome_texture_format", 0) or 0)
+        subtract_sun = bool(getattr(r, "enable_shadows", False))
+        dome_cs = self.color_mgr.resolve_file_colorspace(dome_path)
+        ctx_tok = getattr(self, "_gl_ctx_token", None)
+        need_cube = (getattr(self, "render_engine", "OpenGL") != "RTX")
+        if ctx_tok and TextureManager.is_dome_cached(ctx_tok, dome_path, dome_cs, subtract_sun, fmt, need_cube=need_cube):
+            r._defer_uncached_dome_ibl = False
+            return
+
+        if not bool(getattr(self, "async_dome_ibl", True)):
+            r._defer_uncached_dome_ibl = False
+            return
+
+        try:
+            fsize = os.path.getsize(dome_path)
+        except Exception:
+            fsize = 0
+        if fsize < int(getattr(self, "async_dome_min_bytes", 262_144)):
+            r._defer_uncached_dome_ibl = False
+            return
+
+        r._defer_uncached_dome_ibl = True
+        if ctx_tok and coord is not None:
+            coord.schedule(
+                dome_path,
+                colorspace=dome_cs,
+                subtract_sun=subtract_sun,
+                dome_format=fmt,
+                ctx_token=ctx_tok,
+                vram_epoch=int(getattr(r, "_lookdev_vram_epoch", 0)),
+            )
 
     def notify_pathtracer_interactive(
         self,
@@ -1102,6 +1199,7 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
             self.render_engine_combo.blockSignals(True)
             self.render_engine_combo.setCurrentText(norm)
             self.render_engine_combo.blockSignals(False)
+        self._sync_or_schedule_dome_ibl()
         prev_auto = prev_engine == "RTX" or bool(getattr(self.renderer, "auto_subdiv_active", False))
         new_auto = norm == "RTX"
         self.renderer.auto_subdiv_active = new_auto
@@ -1124,22 +1222,38 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                 self.renderer.set_active_purposes(restored)
                 self._sync_purpose_controls(restored)
 
-        was_lod_applied = bool((getattr(self.renderer, "last_dedup_stats", None) or {}).get("lod_applied", False))
+        dstats = getattr(self.renderer, "last_dedup_stats", None) or {}
+        was_lod_applied = bool(dstats.get("lod_applied", False))
+        unique_orig_tris = int(dstats.get("unique_orig_tris", 0) or 0)
+        explicit_keep_lod = bool(getattr(self, "keep_lod_for_rtx", False))
+        if not bool(getattr(self, "_rtx_keep_lod_by_guard", False)) and bool(getattr(self.renderer, "keep_lod_for_rtx", False)):
+            explicit_keep_lod = True
         vram_guard_triggered = False
         if new_auto:
             try:
                 from usd_composer.renderer.rtx_optix_engine import estimate_rtx_vram_requirement
                 force_g = bool(getattr(self, "rtx_force_vram_guard", False))
                 self.renderer.rtx_force_vram_guard = force_g
+                dpr_cur = float(self.devicePixelRatioF() or 1.0)
+                vp_sz = (max(8, int(self.width() * dpr_cur)), max(8, int(self.height() * dpr_cur)))
+                self.renderer._last_vp_size = vp_sz
                 vinfo = estimate_rtx_vram_requirement(
                     self.renderer,
                     force_guard=force_g,
                     optix_engine=getattr(self.pathtracer, "_optix_engine", None),
+                    viewport_size=vp_sz,
+                    enable_restir=bool(getattr(self.pathtracer, "rtx_enable_restir", True)) if self.pathtracer is not None else True,
+                    denoiser_mode=str(getattr(self.pathtracer, "rtx_denoiser_mode", "auto")) if self.pathtracer is not None else "auto",
                 )
                 vram_guard_triggered = bool(vinfo.get("guard", False))
-                self.renderer.keep_lod_for_rtx = vram_guard_triggered
+                eff_keep_lod = bool(explicit_keep_lod or vram_guard_triggered or (unique_orig_tris > 2_000_000))
+                self._rtx_keep_lod_by_guard = bool(eff_keep_lod and not explicit_keep_lod)
+                self.renderer.keep_lod_for_rtx = eff_keep_lod
                 self.renderer.rtx_vram_guard_active = vram_guard_triggered
                 self.renderer.rtx_vram_guard_reason = str(vinfo.get("reason", ""))
+                if self.pathtracer is not None:
+                    self.pathtracer.rtx_vram_scale_cap = float(vinfo.get("recommended_rtx_scale_cap", 1.0))
+                    self.pathtracer._rtx_oidn_cuda_safe = bool(vinfo.get("oidn_cuda_safe", True))
                 if vram_guard_triggered:
                     # Keep LOD geometry & do NOT inflate Catmull-Clark subdiv on OOM-guarded scenes
                     self.renderer.auto_subdiv_active = False
@@ -1153,42 +1267,49 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                     self.pathtracer.rtx_vram_guard_active = False
                     self.pathtracer.rtx_vram_guard_reason = ""
             except Exception:
-                self.renderer.keep_lod_for_rtx = False
+                self._rtx_keep_lod_by_guard = bool((unique_orig_tris > 2_000_000) and not explicit_keep_lod)
+                self.renderer.keep_lod_for_rtx = bool(explicit_keep_lod or (unique_orig_tris > 2_000_000))
                 self.renderer.rtx_vram_guard_active = False
                 self.renderer.rtx_vram_guard_reason = ""
+                if self.pathtracer is not None:
+                    self.pathtracer.rtx_vram_scale_cap = 1.0
+                    self.pathtracer._rtx_oidn_cuda_safe = True
         else:
-            self.renderer.keep_lod_for_rtx = False
+            self._rtx_keep_lod_by_guard = False
+            self.renderer.keep_lod_for_rtx = explicit_keep_lod
             self.renderer.rtx_vram_guard_active = False
             self.renderer.rtx_vram_guard_reason = ""
             if self.pathtracer is not None:
                 self.pathtracer.rtx_vram_guard_active = False
                 self.pathtracer.rtx_vram_guard_reason = ""
+                self.pathtracer.rtx_vram_scale_cap = 1.0
+                self.pathtracer._rtx_oidn_cuda_safe = True
 
         need_lod_rebuild = (
             self.stage is not None
             and bool(getattr(self.renderer, "auto_lod_enabled", True))
             and (new_auto != prev_auto)
             and (
-                (new_auto and was_lod_applied and not vram_guard_triggered)
+                (new_auto and was_lod_applied and not bool(self.renderer.keep_lod_for_rtx))
                 or (
                     not new_auto
                     and (
-                        int((getattr(self.renderer, "last_dedup_stats", None) or {}).get("unique_orig_tris", 0) or 0)
-                        > int(getattr(self.renderer, "auto_lod_poly_budget", 8000000) or 8000000)
-                        or int((getattr(self.renderer, "last_dedup_stats", None) or {}).get("raw_total_tris", 0) or 0)
+                        unique_orig_tris > int(getattr(self.renderer, "auto_lod_poly_budget", 8000000) or 8000000)
+                        or int(dstats.get("raw_total_tris", 0) or 0)
                         > int(getattr(self.renderer, "auto_lod_instanced_budget", 24000000) or 24000000)
                     )
                 )
             )
         )
         eff_subdiv_auto_changed = bool(getattr(self.renderer, "auto_subdiv_active", False) != prev_auto)
-        if (
-            self.stage is not None
-            and (
-                need_lod_rebuild
-                or (int(getattr(self.renderer, "subdiv_level", -1)) < 0 and eff_subdiv_auto_changed)
-            )
-        ):
+        has_subdiv_targets = bool(getattr(self.renderer, "_has_auto_subdiv_candidates", True))
+        need_subdiv_rebuild = bool(
+            int(getattr(self.renderer, "subdiv_level", -1)) < 0
+            and eff_subdiv_auto_changed
+            and has_subdiv_targets
+            and (not new_auto or (not bool(self.renderer.keep_lod_for_rtx) and unique_orig_tris <= 2_000_000))
+        )
+        if self.stage is not None and (need_lod_rebuild or need_subdiv_rebuild):
             self.renderer.rebuild_from_stage(self.stage, getattr(self, "current_time", 0.0))
         elif new_auto and self.stage is not None and hasattr(self.renderer, "sync_gpu_deformed_batches_to_cpu"):
             self.renderer.sync_gpu_deformed_batches_to_cpu(self.stage, getattr(self, "current_time", 0.0))

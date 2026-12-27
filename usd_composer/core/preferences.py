@@ -259,6 +259,9 @@ def apply_runtime_preferences(prefs: Optional[PreferencesManager] = None) -> Non
         TextureManager.DDS_SIDECAR_MAX_DIM = dds_dim
         TextureManager.AUTO_GENERATE_DDS_SIDECARS = auto_dds
         TextureManager.VRAM_RESIDENCY_MODE = res_mode
+        if hasattr(TextureManager, "_dds_prewarm_lock"):
+            with TextureManager._dds_prewarm_lock:
+                TextureManager._dds_prewarm_seen.clear()
     except Exception as _exc:
         _LOGGER.debug("Skipped runtime TextureManager preference sync: %s", _exc)
 

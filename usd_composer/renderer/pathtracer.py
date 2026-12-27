@@ -23,7 +23,7 @@ from usd_composer.renderer.shaders.pathtracer_compute import PathTracerComputeSh
 from usd_composer.renderer.oidn_denoiser import OIDNDenoiser
 from usd_composer.renderer.material_compiler import CompiledMaterialIR, TextureSlotTable
 from usd_composer.renderer.optix_interop import is_optix_interop_available
-from usd_composer.renderer.rtx_optix_engine import OptixPathTracerEngine
+from usd_composer.renderer.rtx_optix_engine import OptixPathTracerEngine, get_cuda_mem_info
 from usd_composer.renderer.tlas_builder import PrototypeBLASCache, TwoLevelBVHBuilder
 
 try:
@@ -765,7 +765,7 @@ class GPUPathTracer:
         self.max_bounces: int = 3
         self.interactive_scale: float = 0.5
         self.firefly_clamp: float = 10.0
-        self.rtx_samples_per_frame: int = 2
+        self.rtx_samples_per_frame: int = 1
         self.rtx_enable_denoiser: bool = True
         self.rtx_denoiser_mode: str = "auto"  # "auto" (SVGF + OIDN AI) | "svgf" | "oidn"
         self.rtx_enable_restir: bool = True
@@ -775,6 +775,8 @@ class GPUPathTracer:
         self.is_converged: bool = False
         self.rtx_vram_guard_active: bool = False
         self.rtx_vram_guard_reason: str = ""
+        self.rtx_vram_scale_cap: float = 1.0
+        self._rtx_oidn_cuda_safe: bool = True
 
         # Render Resolution & Gate Settings
         self.render_resolution_mode: str = "viewport"  # "viewport" | "fixed"
@@ -1076,13 +1078,34 @@ class GPUPathTracer:
 
     @staticmethod
     def _compute_light_sig(gl_renderer: Any) -> tuple:
-        if hasattr(gl_renderer, "get_render_mode_lights"):
-            eff_lights, _, dome_active, _ = gl_renderer.get_render_mode_lights()
+        lmode = str(getattr(gl_renderer, "lighting_mode", "Scene Lights"))
+        if lmode == "Default Lights":
+            eff_lights: List[Any] = []
+            dome_active = False
         else:
-            eff_lights, _, dome_active, _ = gl_renderer._get_effective_lights()
+            is_muted_fn = getattr(gl_renderer, "_is_prim_locally_muted", None)
+            if callable(is_muted_fn):
+                eff_lights = [sl for sl in getattr(gl_renderer, "scene_lights", []) if not is_muted_fn(getattr(sl, "prim_path", None))]
+                dome_active = bool(
+                    getattr(gl_renderer, "has_dome_light", False)
+                    and not is_muted_fn(getattr(gl_renderer, "dome_prim_path", None))
+                )
+            else:
+                eff_lights = list(getattr(gl_renderer, "scene_lights", []))
+                dome_active = bool(getattr(gl_renderer, "has_dome_light", False))
+        dome_path = str(getattr(gl_renderer, "dome_texture_path", "") or "")
+        dome_mtime = 0
+        if dome_path:
+            try:
+                dome_mtime = int(os.stat(dome_path).st_mtime_ns)
+            except Exception:
+                dome_mtime = 0
         return (
+            lmode,
             bool(dome_active),
-            str(getattr(gl_renderer, "dome_texture_path", "")),
+            dome_path,
+            dome_mtime,
+            int(getattr(gl_renderer, "dome_texture_format", 0) or 0),
             round(float(getattr(gl_renderer, "dome_intensity", 1.0)), 4),
             tuple(round(float(x), 4) for x in (getattr(gl_renderer, "dome_color", (1.0, 1.0, 1.0)))),
             getattr(gl_renderer, "dome_rotation_mat", np.eye(3)).tobytes(),
@@ -1339,20 +1362,24 @@ class GPUPathTracer:
         self._udim_ssbo = 0
 
     def _destroy_slot_resources(self, slot: Dict[str, Any]):
-        for f in slot.get("fbo_ids", []) + slot.get("denoise_fbos", []):
-            if f:
-                try:
-                    GL.glDeleteFramebuffers(1, [f])
-                except Exception as _exc:
-                    _LOGGER.debug("glDeleteFramebuffers PT slot cleanup failed: %s", _exc)
-        oidn_t = slot.get("oidn_tex", 0)
-        tex_list = slot.get("tex_accum", []) + slot.get("tex_gbuf", []) + slot.get("tex_albedo", []) + slot.get("denoise_texs", []) + ([oidn_t] if oidn_t else [])
-        for t in tex_list:
-            if t:
-                try:
-                    GL.glDeleteTextures([t])
-                except Exception as _exc:
-                    _LOGGER.debug("glDeleteTextures PT slot cleanup failed: %s", _exc)
+        for f in set(slot.get("fbo_ids", []) + slot.get("denoise_fbos", [])) - {0}:
+            try:
+                GL.glDeleteFramebuffers(1, [f])
+            except Exception as _exc:
+                _LOGGER.debug("glDeleteFramebuffers PT slot cleanup failed: %s", _exc)
+        oidn_t = int(slot.get("oidn_tex", 0) or 0)
+        tex_set = (
+            set(slot.get("tex_accum", []))
+            | set(slot.get("tex_gbuf", []))
+            | set(slot.get("tex_albedo", []))
+            | set(slot.get("denoise_texs", []))
+            | ({oidn_t} if oidn_t else set())
+        ) - {0}
+        if tex_set:
+            try:
+                GL.glDeleteTextures(list(tex_set))
+            except Exception as _exc:
+                _LOGGER.debug("glDeleteTextures PT slot cleanup failed: %s", _exc)
 
     def _destroy_fbos(self):
         for slot in self._fbo_slots.values():
@@ -1386,16 +1413,27 @@ class GPUPathTracer:
         self._fbo_w = 0
         self._fbo_h = 0
 
-    def _alloc_tex2d(self, w: int, h: int) -> int:
+    def _alloc_tex2d(self, w: int, h: int, internal_fmt: int = GL.GL_RGBA32F) -> int:
         tid = int(GL.glGenTextures(1))
         GL.glBindTexture(GL.GL_TEXTURE_2D, tid)
         GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
         GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
         GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
         GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
-        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA32F, w, h, 0, GL.GL_RGBA, GL.GL_FLOAT, None)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, int(internal_fmt), w, h, 0, GL.GL_RGBA, GL.GL_FLOAT, None)
         GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
         return tid
+
+    def _ensure_oidn_tex(self, w: int, h: int, slot_idx: int) -> int:
+        slot = self._fbo_slots.get(slot_idx)
+        if slot is None or slot["w"] != w or slot["h"] != h:
+            return 0
+        oidn_t = int(slot.get("oidn_tex", 0) or 0)
+        if oidn_t == 0:
+            oidn_t = self._alloc_tex2d(w, h, GL.GL_RGBA16F)
+            slot["oidn_tex"] = oidn_t
+            self._oidn_tex = oidn_t
+        return oidn_t
 
     def _activate_slot(self, slot: Dict[str, Any]):
         self._fbo_ids = slot["fbo_ids"]
@@ -1438,48 +1476,73 @@ class GPUPathTracer:
     def _ensure_fbos(self, w: int, h: int, slot_idx: int = 0) -> bool:
         if w <= 0 or h <= 0:
             return False
+        want_optix_slim = bool(self._use_optix_active())
         existing = self._fbo_slots.get(slot_idx)
         if existing is not None and existing["w"] == w and existing["h"] == h:
-            self._activate_slot(existing)
-            self._ensure_queries_and_stats()
-            return True
+            if want_optix_slim or existing.get("has_full_gl_pingpong", True):
+                self._activate_slot(existing)
+                self._ensure_queries_and_stats()
+                return True
         if existing is not None:
             self._destroy_slot_resources(existing)
             self._fbo_slots.pop(slot_idx, None)
         try:
-            fbo_ids = [0, 0]
-            tex_accum = [0, 0]
-            tex_gbuf = [0, 0]
-            tex_albedo = [0, 0]
-            denoise_fbos = [0, 0]
-            denoise_texs = [0, 0]
-            tg_shared = self._alloc_tex2d(w, h)
-            for i in range(2):
-                fbo = int(GL.glGenFramebuffers(1))
-                ta = self._alloc_tex2d(w, h)
-                talb = self._alloc_tex2d(w, h)
-                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo)
-                GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, ta, 0)
+            if want_optix_slim:
+                ta0 = self._alloc_tex2d(w, h, GL.GL_RGBA32F)
+                tg_shared = self._alloc_tex2d(w, h, GL.GL_RGBA32F)
+                talb0 = self._alloc_tex2d(w, h, GL.GL_RGBA32F)
+                fbo0 = int(GL.glGenFramebuffers(1))
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo0)
+                GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, ta0, 0)
                 GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT1, GL.GL_TEXTURE_2D, tg_shared, 0)
-                GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT2, GL.GL_TEXTURE_2D, talb, 0)
+                GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT2, GL.GL_TEXTURE_2D, talb0, 0)
                 GL.glDrawBuffers(3, [GL.GL_COLOR_ATTACHMENT0, GL.GL_COLOR_ATTACHMENT1, GL.GL_COLOR_ATTACHMENT2])
                 if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
                     raise RuntimeError("MRT PathTracer FBO incomplete")
-                fbo_ids[i] = fbo
-                tex_accum[i] = ta
-                tex_gbuf[i] = tg_shared if i == 0 else 0
-                tex_albedo[i] = talb
+                dtex0 = self._alloc_tex2d(w, h, GL.GL_RGBA16F)
+                fbo_ids = [fbo0, fbo0]
+                tex_accum = [ta0, ta0]
+                tex_gbuf = [tg_shared, 0]
+                tex_albedo = [talb0, talb0]
+                denoise_fbos = [0, 0]
+                denoise_texs = [dtex0, 0]
+                oidn_tex = 0  # Lazy-allocated only when OIDN runs
+                has_full = False
+            else:
+                fbo_ids = [0, 0]
+                tex_accum = [0, 0]
+                tex_gbuf = [0, 0]
+                tex_albedo = [0, 0]
+                denoise_fbos = [0, 0]
+                denoise_texs = [0, 0]
+                tg_shared = self._alloc_tex2d(w, h, GL.GL_RGBA32F)
+                for i in range(2):
+                    fbo = int(GL.glGenFramebuffers(1))
+                    ta = self._alloc_tex2d(w, h, GL.GL_RGBA32F)
+                    talb = self._alloc_tex2d(w, h, GL.GL_RGBA32F)
+                    GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo)
+                    GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, ta, 0)
+                    GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT1, GL.GL_TEXTURE_2D, tg_shared, 0)
+                    GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT2, GL.GL_TEXTURE_2D, talb, 0)
+                    GL.glDrawBuffers(3, [GL.GL_COLOR_ATTACHMENT0, GL.GL_COLOR_ATTACHMENT1, GL.GL_COLOR_ATTACHMENT2])
+                    if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
+                        raise RuntimeError("MRT PathTracer FBO incomplete")
+                    fbo_ids[i] = fbo
+                    tex_accum[i] = ta
+                    tex_gbuf[i] = tg_shared if i == 0 else 0
+                    tex_albedo[i] = talb
 
-                dfbo = int(GL.glGenFramebuffers(1))
-                dtex = self._alloc_tex2d(w, h)
-                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, dfbo)
-                GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, dtex, 0)
-                if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
-                    raise RuntimeError("Denoise FBO incomplete")
-                denoise_fbos[i] = dfbo
-                denoise_texs[i] = dtex
+                    dfbo = int(GL.glGenFramebuffers(1))
+                    dtex = self._alloc_tex2d(w, h, GL.GL_RGBA32F)
+                    GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, dfbo)
+                    GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, dtex, 0)
+                    if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
+                        raise RuntimeError("Denoise FBO incomplete")
+                    denoise_fbos[i] = dfbo
+                    denoise_texs[i] = dtex
+                oidn_tex = self._alloc_tex2d(w, h, GL.GL_RGBA32F)
+                has_full = True
 
-            oidn_tex = self._alloc_tex2d(w, h)
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
             new_slot = {
                 "fbo_ids": fbo_ids,
@@ -1491,6 +1554,7 @@ class GPUPathTracer:
                 "oidn_tex": oidn_tex,
                 "w": int(w),
                 "h": int(h),
+                "has_full_gl_pingpong": bool(has_full),
             }
             self._fbo_slots[slot_idx] = new_slot
             self._activate_slot(new_slot)
@@ -1890,6 +1954,9 @@ class GPUPathTracer:
         """Material-only sync on OptiX: updates MDL arg blocks or prototype d_mats9 in-place with 0 BVH rebuilds."""
         if not self._use_optix_active() or self._optix_engine is None or not self._optix_active:
             return self._rebuild_gpu_scene(gl_renderer, allow_async=True)
+        if gl_renderer is not None:
+            gl_renderer._last_enable_restir = bool(getattr(self, "rtx_enable_restir", True))
+            gl_renderer._last_denoiser_mode = str(getattr(self, "rtx_denoiser_mode", "auto"))
         batches, purposes = self._filter_active_batches(gl_renderer)
         geom_sig = self._compute_bvh_geom_sig(batches, purposes)
         if geom_sig != self._uploaded_geom_sig:
@@ -1928,6 +1995,9 @@ class GPUPathTracer:
         if self._use_optix_active():
             if self._optix_engine is None:
                 self._optix_engine = OptixPathTracerEngine()
+            if gl_renderer is not None:
+                gl_renderer._last_enable_restir = bool(getattr(self, "rtx_enable_restir", True))
+                gl_renderer._last_denoiser_mode = str(getattr(self, "rtx_denoiser_mode", "auto"))
             batches, purposes = self._filter_active_batches(gl_renderer)
             geom_sig = self._compute_bvh_geom_sig(batches, purposes)
             mat_sig = self._compute_material_sig(batches, purposes)
@@ -1957,6 +2027,8 @@ class GPUPathTracer:
                 self._use_tlas = True
                 self.rtx_vram_guard_active = bool(self._optix_engine.vram_guard_active)
                 self.rtx_vram_guard_reason = str(self._optix_engine.vram_guard_reason or "")
+                self.rtx_vram_scale_cap = float(getattr(self._optix_engine, "recommended_rtx_scale_cap", 1.0))
+                self._rtx_oidn_cuda_safe = bool(getattr(self._optix_engine, "oidn_cuda_safe", True))
                 self._diff_paths = list(self._optix_engine._diff_paths)
                 self._norm_paths = list(self._optix_engine._norm_paths)
                 self._rough_paths = list(self._optix_engine._rough_paths)
@@ -2149,6 +2221,9 @@ class GPUPathTracer:
 
         interactive_now = bool(camera_moved or self._interactive_active)
         res_scale = float(np.clip(self.render_res_scale, 0.03125, 1.0))
+        if rtx_mode:
+            eff_cap = float(np.clip(getattr(self, "rtx_vram_scale_cap", 1.0), 0.25, 1.0))
+            res_scale = min(res_scale, eff_cap)
         scale = res_scale * (float(np.clip(self.interactive_scale, 0.2, 1.0)) if interactive_now else 1.0)
         rt_w = max(8, int(round(base_w * scale)))
         rt_h = max(8, int(round(base_h * scale)))
@@ -2228,7 +2303,17 @@ class GPUPathTracer:
             if interactive_now:
                 spf = 1
             elif rtx_mode:
-                spf = max(1, int(self.rtx_samples_per_frame))
+                req_spf = max(1, int(self.rtx_samples_per_frame))
+                heavy_scene = bool(
+                    int(getattr(self, "_num_tris", 0) or 0) > 250_000
+                    or (int(rt_w) * int(rt_h)) > 1_200_000
+                )
+                if self._last_gpu_ms > 50.0 or (self.sample_count == 0 and heavy_scene):
+                    spf = 1
+                elif self._last_gpu_ms > 25.0:
+                    spf = min(req_spf, 2)
+                else:
+                    spf = req_spf
             else:
                 if self.sample_count == 0:
                     spf = 1
@@ -2250,8 +2335,9 @@ class GPUPathTracer:
             dome_cs = 1
             dome_fmt = int(getattr(gl_renderer, "dome_texture_format", 0) or 0)
             dome_path = getattr(gl_renderer, "dome_texture_path", None)
+            defer_dome = bool(getattr(gl_renderer, "_defer_uncached_dome_ibl", False))
             if dome_active and dome_path:
-                dome_tex_id = TextureManager.get_texture(dome_path)
+                dome_tex_id = TextureManager.peek_texture(dome_path) if defer_dome else TextureManager.get_texture(dome_path)
                 if dome_tex_id:
                     has_dome_map = 1
                     try:
@@ -2268,12 +2354,18 @@ class GPUPathTracer:
                     except Exception:
                         low_p = str(dome_path).lower()
                         dome_cs = 1 if low_p.endswith((".exr", ".hdr", ".rat")) else 0
-                    dome_cdf_id = TextureManager.get_dome_cdf_texture(dome_path, dome_format=dome_fmt)
+                    dome_cdf_id = (
+                        TextureManager.peek_dome_cdf_texture(dome_path, dome_format=dome_fmt)
+                        if defer_dome
+                        else TextureManager.get_dome_cdf_texture(dome_path, dome_format=dome_fmt)
+                    )
                     if dome_cdf_id:
                         has_dome_cdf = 1
 
             optix_rendered = False
             if use_optix:
+                if not bool(getattr(self, "rtx_enable_restir", True)):
+                    self._optix_engine.free_restir_buffers()
                 t_opt0 = time.perf_counter()
                 try:
                     active_px = self._optix_engine.render_frame(
@@ -2326,74 +2418,85 @@ class GPUPathTracer:
         gbuf_tex = self._tex_gbuf[0]
         albedo_tex = self._tex_albedo[latest_idx]
 
-        # Hybrid Denoiser in RTX mode: Variance-Guided 5-Pass GPU SVGF + Async Intel OIDN AI (CUDA/CPU)
+        # Hybrid Denoiser in RTX mode: Variance-Guided 5-Pass GPU SVGF + Deferred Intel OIDN AI (CUDA/CPU)
         display_tex = accum_tex
         remodulate = 0
         denoise_mode = str(getattr(self, "rtx_denoiser_mode", "auto") or "auto").lower()
         use_oidn_mode = bool(rtx_mode and self.rtx_enable_denoiser and denoise_mode in ("auto", "oidn"))
 
-        if use_oidn_mode and not interactive_now and self._oidn_tex:
+        if use_oidn_mode and not interactive_now:
+            is_final = bool(self.is_converged or self.sample_count >= target_samples)
+            # In "auto" mode, defer expensive OIDN until final convergence; progressive samples use ~9ms CUDA SVGF
+            should_run_oidn_now = bool(is_final or denoise_mode == "oidn")
             used_zero_copy_oidn = False
-            if (
-                self._optix_active
-                and self._optix_engine is not None
-                and self._optix_engine._initialized
-                and self.oidn_denoiser.is_cuda_shared_supported()
-            ):
-                is_final = bool(self.is_converged or self.sample_count >= target_samples)
-                if is_final or denoise_mode == "oidn":
+            if should_run_oidn_now:
+                s_key = getattr(self.oidn_denoiser, "_shared_key", None)
+                already_oidn_alloc = bool(
+                    self.oidn_denoiser._shared_filter is not None
+                    and s_key is not None
+                    and len(s_key) >= 6
+                    and int(s_key[4]) == int(rt_w)
+                    and int(s_key[5]) == int(rt_h)
+                )
+                allow_zc_cuda = bool(
+                    self._optix_active
+                    and self._optix_engine is not None
+                    and self._optix_engine._initialized
+                    and self.oidn_denoiser.is_cuda_shared_supported()
+                )
+                if allow_zc_cuda and denoise_mode == "auto" and not already_oidn_alloc:
+                    free_b, _ = get_cuda_mem_info()
+                    oidn_need_b = max(1_600_000_000, int(rt_w) * int(rt_h) * 340 + 700_000_000)
+                    if (not getattr(self, "_rtx_oidn_cuda_safe", True)) or (free_b > 0 and free_b < oidn_need_b):
+                        allow_zc_cuda = False
+                        self._optix_engine.release_oidn_buffers()
+
+                if allow_zc_cuda:
                     should_zc = (self._oidn_last_submitted_sample != self.sample_count)
-                else:
-                    milestone_gap = max(16, self._oidn_last_sample) if self._oidn_last_sample > 0 else 4
-                    should_zc = (
-                        self.sample_count >= 4
-                        and self._oidn_last_submitted_sample != self.sample_count
-                        and (self._oidn_last_sample < 0 or (self.sample_count - self._oidn_last_sample) >= milestone_gap)
-                    )
-                if should_zc and self._optix_engine.denoise_to_gl_zero_copy(self.oidn_denoiser, self._oidn_tex, rt_w, rt_h):
-                    self._oidn_tex_valid = True
-                    self._oidn_last_sample = int(self.sample_count)
-                    self._oidn_last_submitted_sample = int(self.sample_count)
-                used_zero_copy_oidn = bool(self._oidn_tex_valid)
+                    if should_zc:
+                        oidn_tid = self._ensure_oidn_tex(rt_w, rt_h, slot_idx)
+                        if oidn_tid and self._optix_engine.denoise_to_gl_zero_copy(self.oidn_denoiser, oidn_tid, rt_w, rt_h):
+                            self._oidn_tex_valid = True
+                            self._oidn_last_sample = int(self.sample_count)
+                            self._oidn_last_submitted_sample = int(self.sample_count)
+                    used_zero_copy_oidn = bool(self._oidn_tex_valid and self._oidn_tex)
 
-            if not used_zero_copy_oidn:
-                ready = self.oidn_denoiser.consume_ready(self._oidn_gen, rt_w, rt_h)
-                if ready is not None:
-                    done_smp, out_rgba = ready
-                    GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
-                    GL.glBindTexture(GL.GL_TEXTURE_2D, self._oidn_tex)
-                    GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, rt_w, rt_h, GL.GL_RGBA, GL.GL_FLOAT, out_rgba)
-                    GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-                    self._oidn_tex_valid = True
-                    self._oidn_last_sample = int(done_smp)
+                if not used_zero_copy_oidn:
+                    ready = self.oidn_denoiser.consume_ready(self._oidn_gen, rt_w, rt_h)
+                    if ready is not None:
+                        done_smp, out_rgba = ready
+                        oidn_tid = self._ensure_oidn_tex(rt_w, rt_h, slot_idx)
+                        if oidn_tid:
+                            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+                            GL.glBindTexture(GL.GL_TEXTURE_2D, oidn_tid)
+                            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, rt_w, rt_h, GL.GL_RGBA, GL.GL_FLOAT, out_rgba)
+                            GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+                            self._oidn_tex_valid = True
+                            self._oidn_last_sample = int(done_smp)
 
-                if self.sample_count >= 1 and not self.oidn_denoiser.is_busy():
-                    is_final = bool(self.is_converged or self.sample_count >= target_samples)
-                    if is_final:
+                    if self.sample_count >= 1 and not self.oidn_denoiser.is_busy():
                         should_submit = (self._oidn_last_submitted_sample != self.sample_count)
-                    elif denoise_mode == "oidn":
-                        should_submit = (self._oidn_last_submitted_sample != self.sample_count)
-                    else:
-                        milestone_gap = max(16, self._oidn_last_sample) if self._oidn_last_sample > 0 else 4
-                        should_submit = (
-                            self.sample_count >= 4
-                            and self._oidn_last_submitted_sample != self.sample_count
-                            and (self._oidn_last_sample < 0 or (self.sample_count - self._oidn_last_sample) >= milestone_gap)
-                        )
-                    if should_submit:
-                        GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 4)
-                        GL.glBindTexture(GL.GL_TEXTURE_2D, accum_tex)
-                        acc_raw = GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT)
-                        GL.glBindTexture(GL.GL_TEXTURE_2D, albedo_tex)
-                        alb_raw = GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT)
-                        GL.glBindTexture(GL.GL_TEXTURE_2D, gbuf_tex)
-                        gbuf_raw = GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT)
-                        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-                        acc_np = np.frombuffer(acc_raw, dtype=np.float32).reshape(rt_h, rt_w, 4).copy()
-                        alb_np = np.frombuffer(alb_raw, dtype=np.float32).reshape(rt_h, rt_w, 4).copy()
-                        gbuf_np = np.frombuffer(gbuf_raw, dtype=np.float32).reshape(rt_h, rt_w, 4).copy()
-                        if self.oidn_denoiser.submit_async(self._oidn_gen, self.sample_count, acc_np, alb_np, gbuf_np):
-                            self._oidn_last_submitted_sample = self.sample_count
+                        if should_submit:
+                            GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 4)
+                            GL.glBindTexture(GL.GL_TEXTURE_2D, accum_tex)
+                            acc_raw = GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT)
+                            GL.glBindTexture(GL.GL_TEXTURE_2D, albedo_tex)
+                            alb_raw = GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT)
+                            GL.glBindTexture(GL.GL_TEXTURE_2D, gbuf_tex)
+                            gbuf_raw = GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT)
+                            GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+                            acc_np = np.frombuffer(acc_raw, dtype=np.float32).reshape(rt_h, rt_w, 4).copy()
+                            alb_np = np.frombuffer(alb_raw, dtype=np.float32).reshape(rt_h, rt_w, 4).copy()
+                            gbuf_np = np.frombuffer(gbuf_raw, dtype=np.float32).reshape(rt_h, rt_w, 4).copy()
+                            if self.oidn_denoiser.submit_async(
+                                self._oidn_gen,
+                                self.sample_count,
+                                acc_np,
+                                alb_np,
+                                gbuf_np,
+                                force_cpu=(denoise_mode == "auto"),
+                            ):
+                                self._oidn_last_submitted_sample = self.sample_count
 
         if rtx_mode and self.rtx_enable_denoiser:
             if not interactive_now and use_oidn_mode and self._oidn_tex_valid and self._oidn_tex:
@@ -2852,6 +2955,10 @@ class GPUPathTracer:
             self._invalidate_oidn()
         self._destroy_fbos()
         self._destroy_tbos()
+        self.rtx_vram_guard_active = False
+        self.rtx_vram_guard_reason = ""
+        self.rtx_vram_scale_cap = 1.0
+        self._rtx_oidn_cuda_safe = True
         self.sample_count = 0
         self.is_converged = False
         self._q_active = [False, False]

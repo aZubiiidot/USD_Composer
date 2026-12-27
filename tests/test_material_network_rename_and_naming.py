@@ -330,6 +330,7 @@ win.undo_stack.redo()
 app.processEvents()
 assert noise.name == "separate3_2", f"Panel L2 redo failed: {noise.name}"
 
+win._skip_close_save_prompt = True
 win.undo_stack.setClean()
 win.hide()
 win.close()

@@ -240,16 +240,23 @@ class AsciiInspector(QWidget):
             layer = self.current_stage.GetRootLayer()
 
         if not layer:
-            self.layer_label.setText("Sdf.Layer (none)")
-            self.text_edit.setPlainText("# No layer selected")
+            if getattr(self, "_last_rendered_key", None) != ("__none__", ""):
+                self._last_rendered_key = ("__none__", "")
+                self.layer_label.setText("Sdf.Layer (none)")
+                self.text_edit.setPlainText("# No layer selected")
             return
 
         name = layer.GetDisplayName() or layer.identifier
         self.layer_label.setText(name)
         try:
             usda_text = layer.ExportToString()
-            self.text_edit.setPlainText(self._truncate_if_needed(usda_text))
+            truncated = self._truncate_if_needed(usda_text)
+            key = (name, truncated)
+            if getattr(self, "_last_rendered_key", None) != key:
+                self._last_rendered_key = key
+                self.text_edit.setPlainText(truncated)
         except Exception as e:
+            self._last_rendered_key = None
             self.text_edit.setPlainText(f"# Error exporting layer: {e}")
 
     def copy_smart(self):

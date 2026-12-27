@@ -204,9 +204,21 @@ try {
                 }
                 $mdlPlugBuild = Join-Path $ThirdPartyDir "_build_usd_mdl\build"
                 $genArgs = if ($CMakeGenerator) { @("-G", $CMakeGenerator) } else { @() }
+                $usdFwd = $OpenUsdDir.Replace('\', '/')
+                $tbbDir = "$usdFwd/lib/cmake/TBB"
+                $mtlxDir = "$usdFwd/lib/cmake/MaterialX"
+                $mdlFwd = $MdlSdkDir.Replace('\', '/')
+                $mdlPlugFwd = $UsdMdlDir.Replace('\', '/')
                 cmake -S $srcMdlPlug -B $mdlPlugBuild @genArgs -A x64 `
-                    "-Dpxr_DIR=$OpenUsdDir" "-DMDL_SDK_DIR=$MdlSdkDir" "-DCMAKE_INSTALL_PREFIX=$UsdMdlDir"
+                    "-DCMAKE_PREFIX_PATH=$usdFwd;$usdFwd/lib/cmake" `
+                    "-Dpxr_DIR=$usdFwd" `
+                    "-DTBB_DIR=$tbbDir" `
+                    "-DMaterialX_DIR=$mtlxDir" `
+                    "-DMDL_SDK_DIR=$mdlFwd" `
+                    "-DCMAKE_INSTALL_PREFIX=$mdlPlugFwd"
+                if ($LASTEXITCODE -ne 0) { throw "usd-mdl CMake configure failed." }
                 cmake --build $mdlPlugBuild --config Release
+                if ($LASTEXITCODE -ne 0) { throw "usd-mdl CMake build failed." }
                 cmake --install $mdlPlugBuild --config Release
                 if ($LASTEXITCODE -ne 0) { throw "usd-mdl source build failed." }
             }
@@ -231,19 +243,33 @@ try {
         Write-Warning "OpenUSD Python bindings not found at $PxrSite\pxr"
     }
 
-    # Make prebuilt pxrConfig.cmake Python paths relocatable if pointing elsewhere
+    # Make prebuilt pxrConfig.cmake & pxrTargets.cmake paths relocatable
     $pxrCfg = Join-Path $OpenUsdDir "pxrConfig.cmake"
     if (Test-Path -LiteralPath $pxrCfg) {
         $cfgRaw = Get-Content -LiteralPath $pxrCfg -Raw
         $escapedPy = $PythonExe.Replace("\", "/")
         if ($cfgRaw -notmatch [regex]::Escape($PythonExe) -and $cfgRaw -notmatch [regex]::Escape($escapedPy)) {
-            Write-Host "      Patching stale Python paths inside pxrConfig.cmake -> $PythonExe"
-            $cfgRaw = [regex]::Replace($cfgRaw, '\[\[[^\]]*python\.exe\]\]', "[[$PythonExe]]")
-            $pyLib = Join-Path $RuntimeDir "libs\python311.lib"
-            $pyInc = Join-Path $RuntimeDir "Include"
-            $cfgRaw = [regex]::Replace($cfgRaw, '\[\[[^\]]*python311\.lib\]\]', "[[$pyLib]]")
-            $cfgRaw = [regex]::Replace($cfgRaw, '\[\[[^\]]*runtime[/\\]python[/\\]Include\]\]', "[[$pyInc]]")
+            Write-Host "      Patching pxrConfig.cmake relocatable paths -> $PythonExe"
+            $pyLib = (Join-Path $RuntimeDir "libs\python311.lib").Replace("\", "/")
+            $pyInc = (Join-Path $RuntimeDir "Include").Replace("\", "/")
+            $cfgRaw = [regex]::Replace($cfgRaw, '(?s)(if\s*\(\s*NOT\s+DEFINED\s+Python3_EXECUTABLE\s*\)\s+if\s*\(\s*NOT\s+)\[\[[^\]]*\]\](\s+STREQUAL\s+""\s*\)\s+set\s*\(\s*Python3_EXECUTABLE\s+)\[\[[^\]]*\]\]', { param($m) $m.Groups[1].Value + "[[$escapedPy]]" + $m.Groups[2].Value + "[[$escapedPy]]" })
+            $cfgRaw = [regex]::Replace($cfgRaw, '(?s)(if\s*\(\s*NOT\s+DEFINED\s+Python3_LIBRARY\s*\)\s+if\s*\(\s*NOT\s+)\[\[[^\]]*\]\](\s+STREQUAL\s+""\s*\)\s+set\s*\(\s*Python3_LIBRARY\s+)\[\[[^\]]*\]\]', { param($m) $m.Groups[1].Value + "[[$pyLib]]" + $m.Groups[2].Value + "[[$pyLib]]" })
+            $cfgRaw = [regex]::Replace($cfgRaw, '(?s)(if\s*\(\s*NOT\s+DEFINED\s+Python3_INCLUDE_DIR\s*\)\s+if\s*\(\s*NOT\s+)\[\[[^\]]*\]\](\s+STREQUAL\s+""\s*\)\s+set\s*\(\s*Python3_INCLUDE_DIR\s+)\[\[[^\]]*\]\]', { param($m) $m.Groups[1].Value + "[[$pyInc]]" + $m.Groups[2].Value + "[[$pyInc]]" })
+            $cfgRaw = [regex]::Replace($cfgRaw, '(?i)\[\[[^\]]*[/\\]lib[/\\]cmake[/\\]MaterialX\]\]', { param($m) '[[${PXR_CMAKE_DIR}/lib/cmake/MaterialX]]' })
+            $cfgRaw = [regex]::Replace($cfgRaw, '(?i)"[A-Za-z]:[/\\][^"]*[/\\]include"', { param($m) '"${PXR_CMAKE_DIR}/include"' })
+            if ($cfgRaw -notmatch 'TBB_DIR' -and $cfgRaw -match 'find_dependency\(TBB') {
+                $cfgRaw = $cfgRaw.Replace('find_dependency(TBB', 'if (NOT DEFINED TBB_DIR AND EXISTS "${PXR_CMAKE_DIR}/lib/cmake/TBB/TBBConfig.cmake")' + "`n        set(TBB_DIR " + '"${PXR_CMAKE_DIR}/lib/cmake/TBB")' + "`n    endif()`n    find_dependency(TBB")
+            }
             Set-Content -LiteralPath $pxrCfg -Value $cfgRaw -Encoding UTF8
+        }
+    }
+    $pxrTargets = Join-Path $OpenUsdDir "cmake\pxrTargets.cmake"
+    if (Test-Path -LiteralPath $pxrTargets) {
+        $ptRaw = Get-Content -LiteralPath $pxrTargets -Raw
+        $ptNew = [regex]::Replace($ptRaw, ';[A-Za-z]:[/\\][^";]*(?i:include[^";]*)', { param($m) ';${Python3_INCLUDE_DIRS}' })
+        $ptNew = [regex]::Replace($ptNew, 'INTERFACE_SYSTEM_INCLUDE_DIRECTORIES\s+"[A-Za-z]:[/\\][^"]+"', { param($m) 'INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${Python3_INCLUDE_DIRS}"' })
+        if ($ptNew -ne $ptRaw) {
+            Set-Content -LiteralPath $pxrTargets -Value $ptNew -Encoding UTF8
         }
     }
 
@@ -311,6 +337,9 @@ try {
     $genArgs = if ($CMakeGenerator) { @("-G", $CMakeGenerator) } else { @() }
     cmake -S (Join-Path $RepoRoot "native") -B $BuildDir @genArgs -A x64 `
         "-DPython_EXECUTABLE=$PythonExe" `
+        "-DPython3_EXECUTABLE=$PythonExe" `
+        "-DTBB_DIR=$($OpenUsdDir.Replace('\', '/'))/lib/cmake/TBB" `
+        "-DMaterialX_DIR=$($OpenUsdDir.Replace('\', '/'))/lib/cmake/MaterialX" `
         "-DUC_ENABLE_OPTIX=$OptixSwitch"
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
 

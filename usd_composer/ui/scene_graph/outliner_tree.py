@@ -870,11 +870,129 @@ class SceneGraphTree(QWidget):
         for i in range(self.tree.topLevelItemCount()):
             update_item_highlight(self.tree.topLevelItem(i))
 
+    def _try_incremental_light_update(
+        self,
+        prev_stage: Optional[Usd.Stage],
+        new_stage: Optional[Usd.Stage],
+        prev_selected_paths: List[str],
+    ) -> bool:
+        if prev_stage is None or new_stage is None or "/" not in self._prim_items_map:
+            return False
+        from usd_composer.renderer.stage_diff import collect_light_diff_paths
+
+        diff = collect_light_diff_paths(prev_stage, new_stage, 0.0, 0.0)
+        if diff is None:
+            return False
+        removed_paths, added_paths, refresh_paths = diff
+
+        self.stage = new_stage
+        self.details_panel.stage = new_stage
+        self.tree.setUpdatesEnabled(False)
+        self.tree.blockSignals(True)
+        try:
+            # 1. Remove deleted or modified light subtrees (deepest first)
+            for r_path in sorted(removed_paths, key=len, reverse=True):
+                if r_path == "/":
+                    continue
+                prefix = r_path + "/"
+                to_drop = sorted(
+                    [k for k in self._prim_items_map.keys() if k == r_path or k.startswith(prefix)],
+                    key=len,
+                    reverse=True,
+                )
+                for k in to_drop:
+                    it = self._prim_items_map.pop(k, None)
+                    if it is not None:
+                        par = it.parent()
+                        if par is not None:
+                            par.removeChild(it)
+                            p_key = par.data(0, Qt.UserRole)
+                            if par.childCount() == 0 and p_key:
+                                par.setData(0, Qt.UserRole + 2, False)
+
+            # 2. Insert added/updated light prims & containers (shallowest first)
+            pred = Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)
+            for a_path in sorted(added_paths, key=len):
+                if a_path == "/" or a_path in self._prim_items_map:
+                    continue
+                prim = new_stage.GetPrimAtPath(Sdf.Path(a_path))
+                if not prim.IsValid():
+                    continue
+                parent_path = prim.GetParent().GetPath().pathString
+                parent_item = self._prim_items_map.get(parent_path)
+                if parent_item is None:
+                    # Ancestor is either lazy-collapsed or filtered away
+                    continue
+                if parent_item.data(0, Qt.UserRole + 2):
+                    # Parent is collapsed and will lazily load children on expand
+                    continue
+                if parent_item.childCount() == 0 and parent_path not in self._expanded_paths and not parent_item.isExpanded():
+                    parent_item.setData(0, Qt.UserRole + 2, True)
+                    placeholder = QTreeWidgetItem(parent_item)
+                    placeholder.setData(0, Qt.UserRole, "__lazy_placeholder__")
+                    continue
+
+                self._add_prim_item_hierarchical(prim, parent_item, self._prim_items_map)
+                new_child = self._prim_items_map.get(a_path)
+                if new_child is not None and parent_item.childCount() > 1:
+                    target_key = prim.GetName().lower()
+                    cur_idx = parent_item.indexOfChild(new_child)
+                    ins_idx = cur_idx
+                    for idx in range(parent_item.childCount()):
+                        if idx == cur_idx:
+                            continue
+                        sib_path = parent_item.child(idx).data(0, Qt.UserRole) or ""
+                        sib_name = sib_path.rsplit("/", 1)[-1].lower()
+                        if sib_name > target_key:
+                            ins_idx = idx
+                            break
+                    if ins_idx != cur_idx:
+                        taken = parent_item.takeChild(cur_idx)
+                        if taken is not None:
+                            parent_item.insertChild(ins_idx if ins_idx < cur_idx else ins_idx - 1, taken)
+
+            # 3. Refresh non-light ancestor presentation metadata if modified
+            for ref_path in refresh_paths:
+                it = self._prim_items_map.get(ref_path)
+                if it is None or ref_path == "/":
+                    continue
+                prim = new_stage.GetPrimAtPath(Sdf.Path(ref_path))
+                if prim.IsValid():
+                    self._apply_prim_item_presentation(it, prim)
+                    if (
+                        not it.data(0, Qt.UserRole + 2)
+                        and it.childCount() == 0
+                        and next(iter(prim.GetFilteredChildren(pred)), None) is not None
+                        and ref_path not in self._expanded_paths
+                        and not it.isExpanded()
+                    ):
+                        it.setData(0, Qt.UserRole + 2, True)
+                        placeholder = QTreeWidgetItem(it)
+                        placeholder.setData(0, Qt.UserRole, "__lazy_placeholder__")
+
+            if self.search_edit.text().strip() or self.kind_filter_combo.currentText() != "All" or self.type_filter_combo.currentText() != "All Types":
+                self._apply_filter()
+        finally:
+            self.tree.blockSignals(False)
+            self.tree.setUpdatesEnabled(True)
+
+        valid_sel = [p for p in prev_selected_paths if new_stage.GetPrimAtPath(Sdf.Path(p)).IsValid()]
+        if valid_sel:
+            self.select_prims(valid_sel)
+        else:
+            self.details_panel.set_stage(new_stage)
+            self._update_collapsed_ancestor_highlights()
+        self._update_act_header_state()
+        return True
+
     def set_stage(self, stage: Optional[Usd.Stage]):
         prev_selected_paths = [
             it.data(0, Qt.UserRole) for it in self.tree.selectedItems()
             if it.data(0, Qt.UserRole) and it.data(0, Qt.UserRole) != "/"
         ]
+
+        if self._try_incremental_light_update(self.stage, stage, prev_selected_paths):
+            return
 
         self.stage = stage
         self.details_panel.stage = stage
@@ -922,9 +1040,7 @@ class SceneGraphTree(QWidget):
             self._update_collapsed_ancestor_highlights()
         self._update_act_header_state()
 
-    def _add_prim_item_hierarchical(self, prim: Usd.Prim, parent_widget, prim_items_map: dict):
-        item = QTreeWidgetItem(parent_widget)
-        item.setSizeHint(0, QSize(0, 18))
+    def _apply_prim_item_presentation(self, item: QTreeWidgetItem, prim: Usd.Prim):
         specifier = prim.GetSpecifier()
 
         prefix = ""
@@ -990,17 +1106,23 @@ class SceneGraphTree(QWidget):
         item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
         item.setCheckState(3, Qt.Unchecked if is_muted else Qt.Checked)
         item.setToolTip(3, "Local viewport-only Active toggle (does not modify USD stage)")
-        prim_items_map[prim_path_str] = item
-        is_expanded = prim_path_str in self._expanded_paths
 
         orig_color_str, is_bold, is_italic = self._get_prim_display_style(prim, is_muted, prefix_color)
         item.setForeground(0, QBrush(QColor(orig_color_str)))
-        if is_bold or is_italic:
-            pf = item.font(0)
-            pf.setBold(is_bold)
-            pf.setItalic(is_italic)
-            item.setFont(0, pf)
+        pf = item.font(0)
+        pf.setBold(is_bold)
+        pf.setItalic(is_italic)
+        item.setFont(0, pf)
         item.setData(0, Qt.UserRole + 1, orig_color_str)
+
+    def _add_prim_item_hierarchical(self, prim: Usd.Prim, parent_widget, prim_items_map: dict):
+        item = QTreeWidgetItem(parent_widget)
+        item.setSizeHint(0, QSize(0, 18))
+        self._apply_prim_item_presentation(item, prim)
+
+        prim_path_str = prim.GetPath().pathString
+        prim_items_map[prim_path_str] = item
+        is_expanded = prim_path_str in self._expanded_paths
 
         pred = Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)
         has_children = next(iter(prim.GetFilteredChildren(pred)), None) is not None

@@ -67,6 +67,7 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
     def __init__(self, parent=None):
         super().__init__(parent)
         self._busy_stack = []
+        self._skip_close_save_prompt: bool = False
         self._busy_begin_sig.connect(self._on_busy_begin_gui, Qt.QueuedConnection)
         self._busy_update_sig.connect(self._on_busy_update_gui, Qt.QueuedConnection)
         self._busy_end_sig.connect(self._on_busy_end_gui, Qt.QueuedConnection)
@@ -781,8 +782,9 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
 
     def apply_preferences(self, initial_startup: bool = False):
         """Applies user preferences from PreferencesManager to undo stack, node scene, and viewports."""
-        from usd_composer.core.preferences import PreferencesManager
+        from usd_composer.core.preferences import PreferencesManager, apply_runtime_preferences
         prefs = PreferencesManager.get_instance()
+        apply_runtime_preferences(prefs)
         self.undo_stack.setUndoLimit(max(10, int(prefs.get("general.undo_limit", 100) or 100)))
         ws = str(prefs.get("general.wire_style", "rounded") or "rounded")
         if hasattr(self.shared_node_scene, "set_wire_style"):
@@ -1199,14 +1201,13 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
                 _LOGGER.debug("removeEventFilter failed: %s", _exc)
 
     def closeEvent(self, event):
-        if not self.isVisible() or "unittest" in sys.modules:
-            unregister_busy_handler()
-            self._busy_stack.clear()
-            self._uninstall_app_event_filter()
-            self._cleanup_workspace_gl()
-            event.accept()
-            return
-        if self._confirm_save_if_modified():
+        suppress_prompt = (
+            not self.isVisible()
+            or "unittest" in sys.modules
+            or bool(getattr(self, "_skip_close_save_prompt", False))
+            or os.environ.get("USD_COMPOSER_SUPPRESS_SAVE_PROMPT") == "1"
+        )
+        if suppress_prompt or self._confirm_save_if_modified():
             unregister_busy_handler()
             self._busy_stack.clear()
             self._uninstall_app_event_filter()

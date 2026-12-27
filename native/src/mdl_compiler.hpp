@@ -129,6 +129,9 @@ struct MdlPtxMaterialSlot {
     bool has_cutout_expr = false;
     bool cutout_is_const = false;
     float cutout_const = 1.0f;
+    bool cutout_uv0_only = false;
+    int32_t cutout_tex_idx = 0;
+    int32_t cutout_tex_chan = 0;
     bool thin_walled = false;
     uint32_t bsdf_func_index = 0xFFFFFFFFu;
     uint32_t bsdf_aux_func_index = 0xFFFFFFFFu;

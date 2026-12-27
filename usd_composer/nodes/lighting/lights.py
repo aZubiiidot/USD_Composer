@@ -326,6 +326,8 @@ class _BaseLightNode(BaseNode):
 
     @staticmethod
     def _refresh_viewport(vp: Any) -> None:
+        if hasattr(vp, "_sync_or_schedule_dome_ibl"):
+            vp._sync_or_schedule_dome_ibl()
         pt = getattr(vp, "pathtracer", None)
         renderer = getattr(vp, "renderer", None)
         if pt is not None and renderer is not None and hasattr(pt, "mark_stage_changed"):
@@ -385,6 +387,8 @@ class DomeLightNode(_BaseLightNode):
     description = "Authors a USD UsdLux.DomeLight with HDRI environment texture and rotation."
 
     def apply_interactive_viewport_sync(self, param_name: str, value: Any, viewports: List[Any], param_panels: List[Any]) -> bool:
+        paths = self.get_target_prim_paths(evaluate=True)
+        dome_path = paths[0] if paths else None
         if param_name in ("position", "rotation", "scale", "translate", "rotate", "rotation_y"):
             handled = super().apply_interactive_viewport_sync(param_name, value, viewports, param_panels)
             xf = self.get_transform_values()
@@ -395,7 +399,12 @@ class DomeLightNode(_BaseLightNode):
                 elif param_name in ("rotation", "rotate") and isinstance(value, (list, tuple)) and len(value) >= 3:
                     r_val = value
                 for vp in viewports:
-                    vp.renderer.set_dome_rotation_euler((float(r_val[0]), float(r_val[1]), float(r_val[2])))
+                    r = getattr(vp, "renderer", None)
+                    if r is None:
+                        continue
+                    if dome_path and getattr(r, "dome_prim_path", None) and r.dome_prim_path != dome_path:
+                        continue
+                    r.set_dome_rotation_euler((float(r_val[0]), float(r_val[1]), float(r_val[2])))
                     self._refresh_viewport(vp)
             return handled
         elif param_name in ("intensity", "exposure"):
@@ -403,7 +412,12 @@ class DomeLightNode(_BaseLightNode):
             base_i = float(value if param_name == "intensity" else (self.get_param_value("intensity") or 1.0))
             total_intensity = base_i * (2.0 ** exp)
             for vp in viewports:
-                vp.renderer.dome_intensity = total_intensity
+                r = getattr(vp, "renderer", None)
+                if r is None:
+                    continue
+                if dome_path and getattr(r, "dome_prim_path", None) and r.dome_prim_path != dome_path:
+                    continue
+                r.dome_intensity = total_intensity
                 self._refresh_viewport(vp)
             return True
         elif param_name in ("color", "enable_color_temperature", "color_temperature"):
@@ -412,8 +426,39 @@ class DomeLightNode(_BaseLightNode):
             ct_k = float(value if param_name == "color_temperature" else (self.get_param_value("color_temperature", 6500.0) or 6500.0))
             final_col, tint = _compute_effective_color(c_val, en_ct, ct_k)
             for vp in viewports:
-                vp.renderer.dome_color = final_col
-                vp.renderer.dome_color_temp_tint = tint
+                r = getattr(vp, "renderer", None)
+                if r is None:
+                    continue
+                if dome_path and getattr(r, "dome_prim_path", None) and r.dome_prim_path != dome_path:
+                    continue
+                r.dome_color = final_col
+                r.dome_color_temp_tint = tint
+                self._refresh_viewport(vp)
+            return True
+        elif param_name in ("texture_file", "format"):
+            tex_raw = str(value if param_name == "texture_file" else (self.get_param_value("texture_file") or "")).strip()
+            fmt_raw = str(value if param_name == "format" else (self.get_param_value("format") or "latlong")).strip().lower()
+            for vp in viewports:
+                r = getattr(vp, "renderer", None)
+                if r is None:
+                    continue
+                if dome_path and getattr(r, "dome_prim_path", None) and r.dome_prim_path != dome_path:
+                    continue
+                resolved_tex = None
+                if tex_raw:
+                    if hasattr(r, "_resolve_asset_path") and getattr(vp, "stage", None) is not None:
+                        resolved_tex = r._resolve_asset_path(vp.stage, tex_raw)
+                    else:
+                        resolved_tex = tex_raw
+                r.dome_texture_path = resolved_tex
+                if fmt_raw == "mirroredball":
+                    r.dome_texture_format = 1
+                elif fmt_raw == "angular":
+                    r.dome_texture_format = 2
+                else:
+                    r.dome_texture_format = 0
+                if hasattr(r, "invalidate_shadow_cache"):
+                    r.invalidate_shadow_cache()
                 self._refresh_viewport(vp)
             return True
         return False

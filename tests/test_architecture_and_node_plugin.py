@@ -160,5 +160,6 @@ class TestArchitectureAndNodePlugin(unittest.TestCase):
             self.assertGreater(len(vp.renderer.batches), 0)
             self.assertIsNotNone(vp.selected_prim_path)
         finally:
+            win._skip_close_save_prompt = True
             win.close()
             app.processEvents()

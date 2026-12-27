@@ -6,6 +6,8 @@
 
 #ifndef __CUDACC__
 #include <stddef.h>
+#else
+#include <cuda_fp16.h>
 #endif
 
 namespace uc_optix {
@@ -62,23 +64,206 @@ struct __align__(16) ReSTIRDIReservoir {
     float4 stats;      // x = W_sum, y = W, z = p_hat, w = M (clamped sample count)
 };
 
+// Packed 48-byte ReSTIR GI Reservoir (exact float3 hit pos & float weights, oct16 normal, fp16 outgoing radiance)
 struct __align__(16) ReSTIRGIReservoir {
     float4 x_s_valid;  // xyz = secondary hit pos, w = 1.0 if valid surface GI sample else 0.0
-    float4 n_s_lum;    // xyz = secondary hit normal, w = target luminance
-    float4 rad_wsum;   // rgb = outgoing radiance L_s at x_s, w = W_sum
     float4 state;      // x = W, y = p_hat, z = M, w = sample_pdf
+    uint4  n_rad_wsum; // x = oct_snorm16(n_s), y = half2(L_s.rg), z = half(L_s.b), w = __float_as_uint(W_sum)
 };
 
+// Packed 64-byte ReSTIR Surface G-buffer record (exact float3 world P, oct16 normals, fp16 BRDF/emission terms)
 struct __align__(16) ReSTIRSurface {
-    float4 p_rough;    // xyz = world P, w = roughness
-    float4 n_met;      // xyz = shading N, w = metallic
-    float4 gn_spec;    // xyz = geometric face normal, w = spec_prob
-    float4 alb_dw;     // rgb = base_col, w = diff_weight
-    float4 f0_valid;   // rgb = F0, w = 1.0 if valid opaque ReSTIR surface else 0.0
-    float4 em_pad;     // rgb = primary emission, w = coat_ior
-    float4 coat_col_w; // rgb = coat_col, w = coat_weight
-    float4 coat_r_pad; // x = coat_roughness, yzw = unused
+    float3 P;
+    uint16_t rough_h;
+    uint16_t met_h;
+    uint32_t oct_n;
+    uint32_t oct_gn;
+    uint16_t spec_prob_h;
+    uint16_t valid_h;
+    uint16_t diff_w_h;
+    uint16_t coat_w_h;
+    uint16_t base_r_h;
+    uint16_t base_g_h;
+    uint16_t base_b_h;
+    uint16_t coat_r_h;
+    uint16_t f0_r_h;
+    uint16_t f0_g_h;
+    uint16_t f0_b_h;
+    uint16_t coat_ior_h;
+    uint16_t em_r_h;
+    uint16_t em_g_h;
+    uint16_t em_b_h;
+    uint16_t _pad0_h;
+    uint16_t coat_rcol_h;
+    uint16_t coat_gcol_h;
+    uint16_t coat_bcol_h;
+    uint16_t _pad1_h;
 };
+
+static_assert(sizeof(ReSTIRGIReservoir) == 48u, "ReSTIRGIReservoir must be 48 bytes");
+static_assert(sizeof(ReSTIRSurface) == 64u, "ReSTIRSurface must be 64 bytes");
+
+#ifdef __CUDACC__
+__forceinline__ __device__ float clamp_half_f(float v) {
+    if (!isfinite(v)) return 0.0f;
+    return fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+__forceinline__ __device__ uint16_t f2h_u16(float v) {
+    return __half_as_ushort(__float2half_rn(clamp_half_f(v)));
+}
+
+__forceinline__ __device__ float h2f_u16(uint16_t h) {
+    float v = __half2float(__ushort_as_half(h));
+    return isfinite(v) ? v : 0.0f;
+}
+
+__forceinline__ __device__ ushort4 pack_h4(float x, float y, float z, float w) {
+    return make_ushort4(f2h_u16(x), f2h_u16(y), f2h_u16(z), f2h_u16(w));
+}
+
+__forceinline__ __device__ ushort4 pack_h4(const float4& v) {
+    return pack_h4(v.x, v.y, v.z, v.w);
+}
+
+__forceinline__ __device__ float4 unpack_h4(const ushort4& h) {
+    return make_float4(h2f_u16(h.x), h2f_u16(h.y), h2f_u16(h.z), h2f_u16(h.w));
+}
+
+__forceinline__ __device__ uint32_t pack_oct_snorm16(float3 n) {
+    float l2 = n.x * n.x + n.y * n.y + n.z * n.z;
+    if (!isfinite(l2) || l2 <= 1e-16f) {
+        n = make_float3(0.0f, 1.0f, 0.0f);
+    } else {
+        float inv = rsqrtf(l2);
+        n = make_float3(n.x * inv, n.y * inv, n.z * inv);
+    }
+    float inv_l1 = 1.0f / fmaxf(fabsf(n.x) + fabsf(n.y) + fabsf(n.z), 1e-6f);
+    float ox = n.x * inv_l1;
+    float oy = n.y * inv_l1;
+    if (n.z < 0.0f) {
+        float nx = (1.0f - fabsf(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
+        float ny = (1.0f - fabsf(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
+        ox = nx;
+        oy = ny;
+    }
+    int32_t ix = max(-32767, min(32767, __float2int_rn(fminf(fmaxf(ox, -1.0f), 1.0f) * 32767.0f)));
+    int32_t iy = max(-32767, min(32767, __float2int_rn(fminf(fmaxf(oy, -1.0f), 1.0f) * 32767.0f)));
+    return (static_cast<uint32_t>(static_cast<uint16_t>(ix)) & 0xFFFFu)
+         | ((static_cast<uint32_t>(static_cast<uint16_t>(iy)) & 0xFFFFu) << 16u);
+}
+
+__forceinline__ __device__ float3 unpack_oct_snorm16(uint32_t packed) {
+    int16_t ix = static_cast<int16_t>(packed & 0xFFFFu);
+    int16_t iy = static_cast<int16_t>((packed >> 16u) & 0xFFFFu);
+    float ox = static_cast<float>(ix) * (1.0f / 32767.0f);
+    float oy = static_cast<float>(iy) * (1.0f / 32767.0f);
+    float nz = 1.0f - fabsf(ox) - fabsf(oy);
+    if (nz < 0.0f) {
+        float nx = ox;
+        float ny = oy;
+        ox = (1.0f - fabsf(ny)) * ((nx >= 0.0f) ? 1.0f : -1.0f);
+        oy = (1.0f - fabsf(nx)) * ((ny >= 0.0f) ? 1.0f : -1.0f);
+    }
+    float3 n = make_float3(ox, oy, nz);
+    float l2 = n.x * n.x + n.y * n.y + n.z * n.z;
+    if (l2 <= 1e-16f) return make_float3(0.0f, 1.0f, 0.0f);
+    float inv = rsqrtf(l2);
+    return make_float3(n.x * inv, n.y * inv, n.z * inv);
+}
+
+__forceinline__ __device__ ReSTIRSurface make_restir_surface(
+    const float3& P, const float3& N, const float3& gN,
+    float rough, float met, float spec_prob, float diff_w, float valid,
+    const float3& base_col, const float3& F0, const float3& em,
+    const float3& coat_col, float coat_w, float coat_r, float coat_ior
+) {
+    ReSTIRSurface s;
+    s.P = P;
+    s.rough_h = f2h_u16(rough);
+    s.met_h = f2h_u16(met);
+    s.oct_n = pack_oct_snorm16(N);
+    s.oct_gn = pack_oct_snorm16(gN);
+    s.spec_prob_h = f2h_u16(spec_prob);
+    s.valid_h = f2h_u16(valid);
+    s.diff_w_h = f2h_u16(diff_w);
+    s.coat_w_h = f2h_u16(coat_w);
+    s.base_r_h = f2h_u16(base_col.x);
+    s.base_g_h = f2h_u16(base_col.y);
+    s.base_b_h = f2h_u16(base_col.z);
+    s.coat_r_h = f2h_u16(coat_r);
+    s.f0_r_h = f2h_u16(F0.x);
+    s.f0_g_h = f2h_u16(F0.y);
+    s.f0_b_h = f2h_u16(F0.z);
+    s.coat_ior_h = f2h_u16(coat_ior);
+    s.em_r_h = f2h_u16(em.x);
+    s.em_g_h = f2h_u16(em.y);
+    s.em_b_h = f2h_u16(em.z);
+    s._pad0_h = 0u;
+    s.coat_rcol_h = f2h_u16(coat_col.x);
+    s.coat_gcol_h = f2h_u16(coat_col.y);
+    s.coat_bcol_h = f2h_u16(coat_col.z);
+    s._pad1_h = 0u;
+    return s;
+}
+
+__forceinline__ __device__ float3 surf_P(const ReSTIRSurface& s) { return s.P; }
+__forceinline__ __device__ float3 surf_N(const ReSTIRSurface& s) { return unpack_oct_snorm16(s.oct_n); }
+__forceinline__ __device__ float3 surf_gN(const ReSTIRSurface& s) { return unpack_oct_snorm16(s.oct_gn); }
+__forceinline__ __device__ float surf_rough(const ReSTIRSurface& s) { return h2f_u16(s.rough_h); }
+__forceinline__ __device__ float surf_met(const ReSTIRSurface& s) { return h2f_u16(s.met_h); }
+__forceinline__ __device__ float surf_spec_prob(const ReSTIRSurface& s) { return h2f_u16(s.spec_prob_h); }
+__forceinline__ __device__ float surf_valid(const ReSTIRSurface& s) { return h2f_u16(s.valid_h); }
+__forceinline__ __device__ float surf_diff_w(const ReSTIRSurface& s) { return h2f_u16(s.diff_w_h); }
+__forceinline__ __device__ float surf_coat_w(const ReSTIRSurface& s) { return h2f_u16(s.coat_w_h); }
+__forceinline__ __device__ float surf_coat_r(const ReSTIRSurface& s) { return h2f_u16(s.coat_r_h); }
+__forceinline__ __device__ float surf_coat_ior(const ReSTIRSurface& s) { return h2f_u16(s.coat_ior_h); }
+__forceinline__ __device__ float3 surf_base_col(const ReSTIRSurface& s) {
+    return make_float3(h2f_u16(s.base_r_h), h2f_u16(s.base_g_h), h2f_u16(s.base_b_h));
+}
+__forceinline__ __device__ float3 surf_F0(const ReSTIRSurface& s) {
+    return make_float3(h2f_u16(s.f0_r_h), h2f_u16(s.f0_g_h), h2f_u16(s.f0_b_h));
+}
+__forceinline__ __device__ float3 surf_em(const ReSTIRSurface& s) {
+    return make_float3(h2f_u16(s.em_r_h), h2f_u16(s.em_g_h), h2f_u16(s.em_b_h));
+}
+__forceinline__ __device__ float3 surf_coat_col(const ReSTIRSurface& s) {
+    return make_float3(h2f_u16(s.coat_rcol_h), h2f_u16(s.coat_gcol_h), h2f_u16(s.coat_bcol_h));
+}
+
+__forceinline__ __device__ void gi_set_n_rad(ReSTIRGIReservoir& r, const float3& n_s, const float3& L_s) {
+    r.n_rad_wsum.x = pack_oct_snorm16(n_s);
+    r.n_rad_wsum.y = static_cast<uint32_t>(f2h_u16(L_s.x))
+                   | (static_cast<uint32_t>(f2h_u16(L_s.y)) << 16u);
+    r.n_rad_wsum.z = static_cast<uint32_t>(f2h_u16(L_s.z));
+}
+
+__forceinline__ __device__ float3 gi_get_n(const ReSTIRGIReservoir& r) {
+    return unpack_oct_snorm16(r.n_rad_wsum.x);
+}
+
+__forceinline__ __device__ float3 gi_get_rad(const ReSTIRGIReservoir& r) {
+    uint16_t hx = static_cast<uint16_t>(r.n_rad_wsum.y & 0xFFFFu);
+    uint16_t hy = static_cast<uint16_t>((r.n_rad_wsum.y >> 16u) & 0xFFFFu);
+    uint16_t hz = static_cast<uint16_t>(r.n_rad_wsum.z & 0xFFFFu);
+    return make_float3(h2f_u16(hx), h2f_u16(hy), h2f_u16(hz));
+}
+
+__forceinline__ __device__ float gi_get_wsum(const ReSTIRGIReservoir& r) {
+    float v = __uint_as_float(r.n_rad_wsum.w);
+    return isfinite(v) ? v : 0.0f;
+}
+
+__forceinline__ __device__ void gi_set_wsum(ReSTIRGIReservoir& r, float wsum) {
+    r.n_rad_wsum.w = __float_as_uint(wsum);
+}
+
+__forceinline__ __device__ float gi_add_wsum(ReSTIRGIReservoir& r, float weight) {
+    float next = gi_get_wsum(r) + weight;
+    r.n_rad_wsum.w = __float_as_uint(next);
+    return next;
+}
+#endif
 
 struct __align__(16) OptixLaunchParams {
     float4* color_out;
@@ -142,8 +327,8 @@ struct __align__(16) OptixLaunchParams {
     uint32_t* active_pixels_out;
 
     // Minifazis 5.1: Motion Vectors & Temporal Disocclusion Buffers
-    float4* motion_out;              // xy = prev_uv - cur_uv, z = cur_hit_t, w = reproj_valid (0/1)
-    float4* prev_normal_depth_out;   // previous frame normal_depth_out for disocclusion
+    ushort4* motion_out;             // fp16x4: xy = prev_uv - cur_uv, z = cur_hit_t, w = reproj_valid (0/1)
+    uint2* prev_normal_depth_out;    // packed: x = oct_snorm16(prev_N), y = __float_as_uint(prev_depth)
     float4 prev_view_proj[4];        // previous frame row-vector View * Proj matrix rows
     float4 prev_eye_pos;             // xyz = prev camera pos, w = has_prev_frame (0/1)
 
@@ -159,8 +344,8 @@ struct __align__(16) OptixLaunchParams {
     ReSTIRGIReservoir* gi_init;
     ReSTIRGIReservoir* gi_res_out;
     ReSTIRSurface* restir_surfaces;
-    float4* demod_out;               // demodulated total irradiance (for 5.3 CUDA SVGF)
-    float4* spec_albedo_out;         // rgb = specular F_V / albedo, w = roughness (for 5.3 SVGF / DLSS-RR)
+    ushort4* demod_out;              // fp16x4 demodulated total irradiance (for 5.3 CUDA SVGF)
+    ushort4* spec_albedo_out;        // fp16x4: rgb = specular F_V / albedo, w = roughness (for 5.3 SVGF / DLSS-RR)
 
     // Stage physical scale (meters per scene unit, e.g. 0.01 for cm)
     float meters_per_unit;
