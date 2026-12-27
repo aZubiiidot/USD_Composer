@@ -8,7 +8,7 @@ import os
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
-from pxr import Usd, UsdGeom, UsdShade
+from pxr import Sdf, Usd, UsdGeom, UsdShade
 
 _LOGGER = logging.getLogger(__name__)
 
