@@ -144,6 +144,8 @@ struct MdlPtxMaterialSlot {
 
 struct MdlPtxCompileResult {
     bool ok = false;
+    bool loaded_from_cache = false;
+    std::string ptx_cache_key;
     std::string error;
     std::string ptx_code;
     std::string ro_segment_name;
@@ -216,6 +218,11 @@ public:
     );
 
     bool has_compiled_handle(const std::string& compiled_handle) const;
+    bool clone_compiled_handle(
+        const std::string& base_handle,
+        const std::unordered_map<std::string, MdlParamOverride>& overrides,
+        std::string& out_new_handle
+    );
     bool remove_compiled_handle(const std::string& compiled_handle);
     void clear_compiled_materials();
 
@@ -270,6 +277,8 @@ private:
     mutable std::recursive_mutex ctx_mutex_;
     std::unordered_map<std::string, std::string> compiled_db_names_;
     std::unordered_map<std::string, std::vector<std::string>> compiled_aux_db_names_;
+    std::unordered_map<std::string, std::unordered_map<std::string, MdlParamOverride>> cloned_handle_overrides_;
+    std::unordered_map<std::string, std::string> compiled_source_meta_;
     std::unordered_map<std::string, uint64_t> loaded_str_mod_hashes_;
     std::unordered_map<std::string, LiveArgBlock*> live_arg_blocks_;
 };

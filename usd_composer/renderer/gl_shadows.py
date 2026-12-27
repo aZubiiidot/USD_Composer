@@ -1,6 +1,7 @@
 """Static shadow atlas caching and multi-light shadow map pass."""
 
 from __future__ import annotations
+import ctypes
 import logging
 import math
 from typing import Dict, List, Optional, Tuple, Any
@@ -344,37 +345,68 @@ class GLShadowMixin:
             self._shadow_freeze_hits = getattr(self, "_shadow_freeze_hits", 0) + 1
             return self._shadow_last_result
 
-        if not is_dynamic_headlight:
-            cache_sig = (
-                sz,
-                round(texel_factor, 4),
-                self.lighting_mode,
-                bool(getattr(self, "show_textures", True)),
-                self.stage_up_axis,
-                tuple(sorted(self.active_purposes)),
-                tuple(sorted(self.locally_muted_prims)),
-                int(getattr(self, "_scene_revision", 0)),
-                int(getattr(self, "_xform_revision", 0)),
-                len(self.batches),
-                freeze_lights_key,
+        headlight_eye_key = (
+            (
+                round(float(eye_pos[0]), 2),
+                round(float(eye_pos[1]), 2),
+                round(float(eye_pos[2]), 2),
             )
-            cached = getattr(self, "_shadow_cache_result", None)
-            if cache_sig == getattr(self, "_shadow_cache_sig", None) and cached is not None:
-                self._shadow_cache_hits = getattr(self, "_shadow_cache_hits", 0) + 1
-                self._shadow_last_sig = freeze_key
-                self._shadow_last_result = cached
-                return cached
-        else:
-            cache_sig = None
+            if is_dynamic_headlight
+            else ()
+        )
+        cache_sig = (
+            sz,
+            round(texel_factor, 4),
+            self.lighting_mode,
+            bool(is_dynamic_headlight),
+            bool(getattr(self, "show_textures", True)),
+            self.stage_up_axis,
+            tuple(sorted(self.active_purposes)),
+            tuple(sorted(self.locally_muted_prims)),
+            int(getattr(self, "_scene_revision", 0)),
+            int(getattr(self, "_xform_revision", 0)),
+            len(self.batches),
+            freeze_lights_key,
+            headlight_eye_key,
+        )
+        cached = getattr(self, "_shadow_cache_result", None)
+        if cache_sig == getattr(self, "_shadow_cache_sig", None) and cached is not None:
+            self._shadow_cache_hits = getattr(self, "_shadow_cache_hits", 0) + 1
+            self._shadow_last_sig = freeze_key
+            self._shadow_last_result = cached
+            return cached
 
         if scene_aabb is None:
             scene_aabb = self._get_active_scene_aabb()
         s_min, s_max, s_center, s_radius = scene_aabb
 
         self._ensure_mega_vbo()
+        if hasattr(self, "_ensure_material_ssbo"):
+            self._ensure_material_ssbo()
         mega_active = bool(self._mega_groups and self._mega_vao_smooth)
-        mega_set = getattr(self, "_mega_opaque_set", self._mega_batch_set)
+        mega_opaque_set = getattr(self, "_mega_opaque_set", self._mega_batch_set)
+        mega_all_set = getattr(self, "_mega_batch_set", mega_opaque_set)
         mega_excl = self._mega_excluded
+
+        if hasattr(self, "_ensure_persistent_static_groups"):
+            self._ensure_persistent_static_groups(mega_active, mega_opaque_set, mega_excl)
+        if hasattr(self, "_ensure_inst_mega_buckets"):
+            self._ensure_inst_mega_buckets(mega_active, mega_opaque_set, mega_excl)
+
+        inst_mega_buckets = getattr(self, "_inst_mega_buckets", {}) or {}
+        inst_mega_batches = getattr(self, "_inst_mega_member_batches", set()) or set()
+        inst_mega_sg_set = getattr(self, "_inst_mega_member_sgs", set()) or set()
+        inst_mega_sg_batch_indices: set = set()
+        if inst_mega_sg_set:
+            for sg in (getattr(self, "_static_group_list", None) or ()):
+                if getattr(sg, "cull_key", None) in inst_mega_sg_set:
+                    inst_mega_sg_batch_indices.update(getattr(sg, "member_indices", ()))
+
+        use_shadow_ssbo_cutout = bool(
+            getattr(self, "_material_ssbo", None) is not None
+            and getattr(self.shadow_shader, "loc_use_vertex_mat_id", -1) != -1
+        )
+        mega_skip_set = mega_all_set if use_shadow_ssbo_cutout else mega_opaque_set
 
         fallback_groups: Dict[Tuple, List[RenderPrimBatch]] = {}
         for idx, b in enumerate(self.batches):
@@ -382,7 +414,9 @@ class GLShadowMixin:
                 continue
             if self._is_batch_translucent(b):
                 continue
-            if mega_active and idx in mega_set and idx not in mega_excl:
+            if mega_active and idx in mega_skip_set and idx not in mega_excl:
+                continue
+            if id(b) in inst_mega_batches or idx in inst_mega_sg_batch_indices:
                 continue
             gpu_buf = self._ensure_batch_gpu_buffers(b)
             if gpu_buf and gpu_buf.vao_smooth:
@@ -461,9 +495,38 @@ class GLShadowMixin:
                     shadow_cull_stats["texel_culled_draws"] += texel_dropped
                     light_cull_mask = light_cull_mask & texel_keep
 
+            if inst_mega_buckets:
+                shadow_packed_px = {
+                    pack["cull_key"]: (0.0,) * len(pack["member_idx_sets"])
+                    for pack in inst_mega_buckets.values()
+                }
+                self._gl_culler.dispatch_packed_cull_buckets(
+                    shadow_packed_px,
+                    light_planes,
+                    view_arr=eye_4x4,
+                    proj_y=1.0,
+                    vp_h=float(tile_sz),
+                    is_ortho=1,
+                )
+                GL.glUseProgram(sh.program)
+                GL.glUniformMatrix4fv(sh.loc_light_vp, 1, GL.GL_FALSE, lvp.ravel())
+                if getattr(sh, "loc_show_textures", -1) != -1:
+                    GL.glUniform1i(sh.loc_show_textures, 1 if getattr(self, "show_textures", True) else 0)
+
+            mat_ssbo = getattr(self, "_material_ssbo", None)
+            tex_arrays = getattr(mat_ssbo, "bucket_tex_arrays", ()) if mat_ssbo is not None else ()
+            scalar_arrays = getattr(mat_ssbo, "bucket_scalar_arrays", ()) if mat_ssbo is not None else ()
+            show_tex = bool(getattr(self, "show_textures", True))
+            if use_shadow_ssbo_cutout and mat_ssbo is not None and getattr(mat_ssbo, "_ssbo", 0):
+                GL.glBindBufferBase(GL.GL_SHADER_STORAGE_BUFFER, 0, mat_ssbo._ssbo)
+                if getattr(mat_ssbo, "udim_ssbo", 0):
+                    GL.glBindBufferBase(GL.GL_SHADER_STORAGE_BUFFER, 2, mat_ssbo.udim_ssbo)
+
             if mega_active:
                 if getattr(sh, "loc_alpha_cutout", -1) != -1:
                     GL.glUniform1i(sh.loc_alpha_cutout, 0)
+                if getattr(sh, "loc_use_vertex_mat_id", -1) != -1:
+                    GL.glUniform1i(sh.loc_use_vertex_mat_id, 0)
                 GL.glBindVertexArray(self._mega_vao_smooth)
                 GL.glUniform1i(sh.loc_use_instancing, 0)
                 GL.glUniformMatrix4fv(sh.loc_model, 1, GL.GL_FALSE, self._IDENTITY_4X4_F32)
@@ -480,7 +543,72 @@ class GLShadowMixin:
                     if len(f_arr) > 0:
                         GL.glMultiDrawArrays(GL.GL_TRIANGLES, f_arr, c_arr, len(f_arr))
 
-            show_tex = bool(getattr(self, "show_textures", True))
+                mega_cut_buckets = getattr(self, "_mega_tex_cutout_buckets", None) or {}
+                if use_shadow_ssbo_cutout and mega_cut_buckets:
+                    if getattr(sh, "loc_alpha_cutout", -1) != -1:
+                        GL.glUniform1i(sh.loc_alpha_cutout, 1)
+                    if getattr(sh, "loc_use_vertex_mat_id", -1) != -1:
+                        GL.glUniform1i(sh.loc_use_vertex_mat_id, 1)
+                    for bid, (b_indices, firsts, counts) in mega_cut_buckets.items():
+                        vis_mask = light_cull_mask[b_indices] if light_cull_mask is not None else np.ones((len(b_indices),), dtype=bool)
+                        if mega_excl:
+                            vis_mask = vis_mask & np.array([int(bi) not in mega_excl for bi in b_indices], dtype=bool)
+                        shadow_cull_stats["total_draws"] += len(b_indices)
+                        kept_cnt = int(np.count_nonzero(vis_mask))
+                        if kept_cnt <= 0:
+                            shadow_cull_stats["culled_draws"] += len(b_indices)
+                            continue
+                        tex_arr_id = int(tex_arrays[bid]) if (bid < len(tex_arrays) and show_tex) else 0
+                        scalar_arr_id = int(scalar_arrays[bid]) if (bid < len(scalar_arrays) and show_tex) else 0
+                        GL.glActiveTexture(GL.GL_TEXTURE2)
+                        GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, tex_arr_id)
+                        if getattr(sh, "loc_has_tex_array", -1) != -1:
+                            GL.glUniform1i(sh.loc_has_tex_array, 1 if tex_arr_id else 0)
+                        GL.glActiveTexture(GL.GL_TEXTURE3)
+                        GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, scalar_arr_id)
+                        if getattr(sh, "loc_has_scalar_array", -1) != -1:
+                            GL.glUniform1i(sh.loc_has_scalar_array, 1 if scalar_arr_id else 0)
+                        f_arr = np.ascontiguousarray(firsts[vis_mask], dtype=np.int32)
+                        c_arr = np.ascontiguousarray(counts[vis_mask], dtype=np.int32)
+                        shadow_cull_stats["drawn_draws"] += kept_cnt
+                        shadow_cull_stats["culled_draws"] += len(b_indices) - kept_cnt
+                        GL.glMultiDrawArrays(GL.GL_TRIANGLES, f_arr, c_arr, len(f_arr))
+
+            if inst_mega_buckets:
+                GL.glUniform1i(sh.loc_use_instancing, 1)
+                for is_cut_pass in (False, True):
+                    if is_cut_pass and not use_shadow_ssbo_cutout:
+                        continue
+                    if getattr(sh, "loc_alpha_cutout", -1) != -1:
+                        GL.glUniform1i(sh.loc_alpha_cutout, 1 if is_cut_pass else 0)
+                    if getattr(sh, "loc_use_vertex_mat_id", -1) != -1:
+                        GL.glUniform1i(sh.loc_use_vertex_mat_id, 1 if is_cut_pass else 0)
+                    for (b_cut, bid), pack in inst_mega_buckets.items():
+                        if bool(b_cut) != is_cut_pass:
+                            continue
+                        vao = pack.get("vao_smooth", 0)
+                        if not vao:
+                            continue
+                        if is_cut_pass:
+                            tex_arr_id = int(tex_arrays[bid]) if (bid < len(tex_arrays) and show_tex) else 0
+                            scalar_arr_id = int(scalar_arrays[bid]) if (bid < len(scalar_arrays) and show_tex) else 0
+                            GL.glActiveTexture(GL.GL_TEXTURE2)
+                            GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, tex_arr_id)
+                            if getattr(sh, "loc_has_tex_array", -1) != -1:
+                                GL.glUniform1i(sh.loc_has_tex_array, 1 if tex_arr_id else 0)
+                            GL.glActiveTexture(GL.GL_TEXTURE3)
+                            GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, scalar_arr_id)
+                            if getattr(sh, "loc_has_scalar_array", -1) != -1:
+                                GL.glUniform1i(sh.loc_has_scalar_array, 1 if scalar_arr_id else 0)
+                        GL.glBindVertexArray(vao)
+                        GL.glBindBuffer(GL.GL_DRAW_INDIRECT_BUFFER, pack["cmd_buf"])
+                        GL.glMultiDrawArraysIndirect(GL.GL_TRIANGLES, ctypes.c_void_p(0), int(pack["n_cmds"]), 16)
+                        shadow_cull_stats["total_draws"] += 1
+                        shadow_cull_stats["drawn_draws"] += 1
+                GL.glBindBuffer(GL.GL_DRAW_INDIRECT_BUFFER, 0)
+
+            if getattr(sh, "loc_use_vertex_mat_id", -1) != -1:
+                GL.glUniform1i(sh.loc_use_vertex_mat_id, 0)
             for (_, is_cut, op_path, df_path, b_op), group in fallback_groups.items():
                 if light_cull_mask is not None:
                     vis_group = [b for b in group if light_cull_mask[batch_idx_map[id(b)]]]
@@ -526,10 +654,16 @@ class GLShadowMixin:
                     GL.glDrawArrays(GL.GL_TRIANGLES, 0, gpu_buf.vertex_count)
         self._last_shadow_cull_stats = shadow_cull_stats
 
+        GL.glActiveTexture(GL.GL_TEXTURE3)
+        GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, 0)
+        GL.glActiveTexture(GL.GL_TEXTURE2)
+        GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, 0)
         GL.glActiveTexture(GL.GL_TEXTURE1)
         GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
         GL.glActiveTexture(GL.GL_TEXTURE0)
         GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+        GL.glBindBufferBase(GL.GL_SHADER_STORAGE_BUFFER, 0, 0)
+        GL.glBindBufferBase(GL.GL_SHADER_STORAGE_BUFFER, 2, 0)
         GL.glBindVertexArray(0)
         GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
         GL.glUseProgram(0)

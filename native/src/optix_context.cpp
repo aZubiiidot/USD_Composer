@@ -171,12 +171,35 @@ bool OptixContextState::init_with_current_gl(bool debug_validation, std::string&
     if (c_en != OPTIX_SUCCESS) {
         fprintf(stderr, "[OptiX][cache] optixDeviceContextSetCacheEnabled(1) failed: %s\n", optixGetErrorName(c_en));
     }
+    std::string cache_loc;
+#ifdef _WIN32
+    wchar_t wbuf[32768] = {};
+    DWORD wlen = GetEnvironmentVariableW(L"OPTIX_CACHE_PATH", wbuf, 32768);
+    if (wlen > 0 && wlen < 32768) {
+        cache_loc = uc_path::fs_path_to_utf8(std::wstring(wbuf, wlen));
+    } else if (const char* cache_env = std::getenv("OPTIX_CACHE_PATH")) {
+        cache_loc = cache_env;
+    }
+    if (cache_loc.empty()) {
+        wchar_t lbuf[32768] = {};
+        DWORD llen = GetEnvironmentVariableW(L"LOCALAPPDATA", lbuf, 32768);
+        if (llen > 0 && llen < 32768) {
+            std::filesystem::path p = std::filesystem::path(std::wstring(lbuf, llen)) / L"USDComposer" / L"optix_cache";
+            std::error_code ec;
+            std::filesystem::create_directories(p, ec);
+            cache_loc = uc_path::fs_path_to_utf8(p.generic_wstring());
+        }
+    }
+#else
     if (const char* cache_env = std::getenv("OPTIX_CACHE_PATH")) {
-        if (*cache_env) {
-            OptixResult c_loc = optixDeviceContextSetCacheLocation(optix_ctx_, cache_env);
-            if (c_loc != OPTIX_SUCCESS) {
-                fprintf(stderr, "[OptiX][cache] optixDeviceContextSetCacheLocation('%s') failed: %s\n", cache_env, optixGetErrorName(c_loc));
-            }
+        cache_loc = cache_env;
+    }
+#endif
+    cache_location_ = cache_loc;
+    if (!cache_loc.empty()) {
+        OptixResult c_loc = optixDeviceContextSetCacheLocation(optix_ctx_, cache_loc.c_str());
+        if (c_loc != OPTIX_SUCCESS) {
+            fprintf(stderr, "[OptiX][cache] optixDeviceContextSetCacheLocation('%s') failed: %s\n", cache_loc.c_str(), optixGetErrorName(c_loc));
         }
     }
 

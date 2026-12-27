@@ -4,6 +4,12 @@ from __future__ import annotations
 from typing import Optional
 from OpenGL import GL
 from usd_composer.renderer.math_culling import GLShaderProgramMixin, _compile_shader_program
+from usd_composer.renderer.shaders.common_glsl import (
+    GLSL_COLOR_MATRICES,
+    GLSL_MATERIAL_LIGHT_STRUCTS,
+    GLSL_SAFE_MATH,
+    build_udim_glsl_helpers,
+)
 
 
 class WireShader(GLShaderProgramMixin):
@@ -418,58 +424,111 @@ class GizmoFlatShader(GLShaderProgramMixin):
 
 
 class ShadowShader(GLShaderProgramMixin):
-    """Lightweight Core 330 depth-only shader for 2x2 Shadow Atlas generation (with alpha-cutout support)."""
+    """Core 4.5 depth-only shader for 2x2 Shadow Atlas generation (MDI + MaterialSSBO alpha-cutout support)."""
 
     VS_CODE = """
-    #version 330 core
-    in vec3 in_position;
-    in vec2 in_uv;
-    in vec4 in_inst_col0;
-    in vec4 in_inst_col1;
-    in vec4 in_inst_col2;
-    in vec4 in_inst_col3;
+    #version 450 core
+    layout(location = 0) in vec3 in_position;
+    layout(location = 2) in vec2 in_uv;
+    layout(location = 5) in vec4 in_inst_col0;
+    layout(location = 6) in vec4 in_inst_col1;
+    layout(location = 7) in vec4 in_inst_col2;
+    layout(location = 8) in vec4 in_inst_col3;
+    layout(location = 14) in uint in_mat_id;
 
     uniform mat4 u_model;
     uniform mat4 u_light_vp;
     uniform int u_use_instancing;
+    uniform int u_use_vertex_mat_id;
 
     out vec2 v_uv;
+    flat out uint v_mat_id;
 
     void main() {
         mat4 model_mat = (u_use_instancing == 1)
             ? mat4(in_inst_col0, in_inst_col1, in_inst_col2, in_inst_col3)
             : u_model;
         v_uv = in_uv;
+        v_mat_id = (u_use_vertex_mat_id == 1) ? in_mat_id : 0u;
         gl_Position = u_light_vp * model_mat * vec4(in_position, 1.0);
     }
     """
 
-    FS_CODE = """
-    #version 330 core
+    FS_CODE = (
+        """
+    #version 450 core
     in vec2 v_uv;
+    flat in uint v_mat_id;
+"""
+        + GLSL_COLOR_MATRICES
+        + GLSL_SAFE_MATH
+        + GLSL_MATERIAL_LIGHT_STRUCTS
+        + build_udim_glsl_helpers(2)
+        + """
+    layout(std430, binding = 0) readonly buffer MaterialSSBO {
+        GPUMaterial u_materials[];
+    };
 
     uniform int u_alpha_cutout;
     uniform int u_show_textures;
+    uniform int u_use_vertex_mat_id;
     uniform int u_has_opacity_map;
     uniform sampler2D u_opacity_map;
     uniform int u_has_diffuse_map;
     uniform sampler2D u_diffuse_map;
     uniform float u_opacity;
+    uniform int u_has_tex_array;
+    uniform sampler2DArray u_tex_array;
+    uniform int u_has_scalar_array;
+    uniform sampler2DArray u_scalar_array;
+
+    float shadow_swizzle_chan(vec4 s, int sw) {
+        if (sw == 1) return s.r;
+        if (sw == 2) return s.g;
+        if (sw == 3) return s.b;
+        if (sw == 4) return s.a;
+        return s.r;
+    }
 
     void main() {
         if (u_alpha_cutout == 1) {
-            float op = clamp(u_opacity, 0.0, 1.0);
-            if (u_show_textures == 1 && u_has_opacity_map == 1) {
-                op *= texture(u_opacity_map, v_uv).r;
-            } else if (u_show_textures == 1 && u_has_diffuse_map == 1) {
-                op *= texture(u_diffuse_map, v_uv).a;
-            }
-            if (op < 0.55) {
-                discard;
+            if (u_use_vertex_mat_id == 1) {
+                GPUMaterial mat = u_materials[v_mat_id];
+                int flags = mat.tex1.z;
+                bool op_is_scalar = ((flags & 2048) != 0);
+                int orm_mask = mat.udim1.z;
+                int op_swiz = (orm_mask >> 8) & 7;
+                vec2 mat_uv = apply_mdl_uv_xform(v_uv, mat.uv_xform0, mat.uv_xform1);
+                vec2 uv_ddx = dFdx(mat_uv);
+                vec2 uv_ddy = dFdy(mat_uv);
+                float op = clamp(mat.metal_ior_spec_op.w, 0.0, 1.0);
+                if (u_show_textures == 1 && (mat.tex1.x >= 0 || mat.udim1.x >= 0)) {
+                    if (op_is_scalar && u_has_scalar_array == 1) {
+                        op *= shadow_swizzle_chan(sample_udim_tex(u_scalar_array, mat.tex1.x, mat.udim1.x, mat_uv, uv_ddx, uv_ddy, -0.5), op_swiz);
+                    } else if (u_has_tex_array == 1) {
+                        op *= shadow_swizzle_chan(sample_udim_tex(u_tex_array, mat.tex1.x, mat.udim1.x, mat_uv, uv_ddx, uv_ddy, -0.5), op_swiz);
+                    }
+                } else if (u_show_textures == 1 && u_has_tex_array == 1 && (mat.tex0.x >= 0 || mat.udim0.x >= 0)) {
+                    op *= sample_udim_tex(u_tex_array, mat.tex0.x, mat.udim0.x, mat_uv, uv_ddx, uv_ddy, -0.5).a;
+                }
+                if (op < 0.55) {
+                    discard;
+                }
+            } else {
+                float op = clamp(u_opacity, 0.0, 1.0);
+                if (u_show_textures == 1 && u_has_opacity_map == 1) {
+                    op *= texture(u_opacity_map, v_uv).r;
+                } else if (u_show_textures == 1 && u_has_diffuse_map == 1) {
+                    op *= texture(u_diffuse_map, v_uv).a;
+                }
+                if (op < 0.55) {
+                    discard;
+                }
             }
         }
     }
     """
+    )
 
     def __init__(self):
         self.program: Optional[int] = None
@@ -477,6 +536,7 @@ class ShadowShader(GLShaderProgramMixin):
         self.loc_model = -1
         self.loc_light_vp = -1
         self.loc_use_instancing = -1
+        self.loc_use_vertex_mat_id = -1
         self.loc_alpha_cutout = -1
         self.loc_show_textures = -1
         self.loc_has_opacity_map = -1
@@ -484,6 +544,10 @@ class ShadowShader(GLShaderProgramMixin):
         self.loc_has_diffuse_map = -1
         self.loc_diffuse_map = -1
         self.loc_opacity = -1
+        self.loc_has_tex_array = -1
+        self.loc_tex_array = -1
+        self.loc_has_scalar_array = -1
+        self.loc_scalar_array = -1
 
     def init_gl(self):
         if self.program is not None:
@@ -498,6 +562,7 @@ class ShadowShader(GLShaderProgramMixin):
                 6: "in_inst_col1",
                 7: "in_inst_col2",
                 8: "in_inst_col3",
+                14: "in_mat_id",
             },
             "ShadowShader",
         )
@@ -508,6 +573,7 @@ class ShadowShader(GLShaderProgramMixin):
         self.loc_model = GL.glGetUniformLocation(prog, "u_model")
         self.loc_light_vp = GL.glGetUniformLocation(prog, "u_light_vp")
         self.loc_use_instancing = GL.glGetUniformLocation(prog, "u_use_instancing")
+        self.loc_use_vertex_mat_id = GL.glGetUniformLocation(prog, "u_use_vertex_mat_id")
         self.loc_alpha_cutout = GL.glGetUniformLocation(prog, "u_alpha_cutout")
         self.loc_show_textures = GL.glGetUniformLocation(prog, "u_show_textures")
         self.loc_has_opacity_map = GL.glGetUniformLocation(prog, "u_has_opacity_map")
@@ -515,11 +581,21 @@ class ShadowShader(GLShaderProgramMixin):
         self.loc_has_diffuse_map = GL.glGetUniformLocation(prog, "u_has_diffuse_map")
         self.loc_diffuse_map = GL.glGetUniformLocation(prog, "u_diffuse_map")
         self.loc_opacity = GL.glGetUniformLocation(prog, "u_opacity")
+        self.loc_has_tex_array = GL.glGetUniformLocation(prog, "u_has_tex_array")
+        self.loc_tex_array = GL.glGetUniformLocation(prog, "u_tex_array")
+        self.loc_has_scalar_array = GL.glGetUniformLocation(prog, "u_has_scalar_array")
+        self.loc_scalar_array = GL.glGetUniformLocation(prog, "u_scalar_array")
         GL.glUseProgram(prog)
         if self.loc_opacity_map != -1:
             GL.glUniform1i(self.loc_opacity_map, 0)
         if self.loc_diffuse_map != -1:
             GL.glUniform1i(self.loc_diffuse_map, 1)
+        if self.loc_tex_array != -1:
+            GL.glUniform1i(self.loc_tex_array, 2)
+        if self.loc_scalar_array != -1:
+            GL.glUniform1i(self.loc_scalar_array, 3)
+        if self.loc_use_vertex_mat_id != -1:
+            GL.glUniform1i(self.loc_use_vertex_mat_id, 0)
         GL.glUseProgram(0)
 
 

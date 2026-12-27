@@ -38,14 +38,16 @@ jobs:
 
       - name: Restore OpenUSD + MaterialX SDK cache
         id: cache-openusd
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: third_party/OpenUSD-SDK
-          key: openusd-${{ runner.os }}-${{ github.event.inputs.openusd_tag || 'v26.11' }}-py311-mtlx-noimg-v1
+          key: openusd-${{ github.event.inputs.openusd_tag || 'v26.11' }}-mtlx-win64-vs2026-v1
+          restore-keys: |
+            openusd-Windows-${{ github.event.inputs.openusd_tag || 'v26.11' }}-py311-mtlx-noimg-v1
 
       - name: Clone & build OpenUSD with MaterialX
         id: build-openusd
-        if: steps.cache-openusd.outputs.cache-hit != 'true'
+        if: steps.cache-openusd.outputs.cache-matched-key == ''
         shell: pwsh
         run: |
           $tag = "${{ github.event.inputs.openusd_tag || 'v26.11' }}"
@@ -60,16 +62,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Save OpenUSD + MaterialX SDK cache
-        if: ${{ !cancelled() && steps.cache-openusd.outputs.cache-hit != 'true' && steps.build-openusd.outcome == 'success' }}
-        uses: actions/cache/save@v5
+        if: ${{ !cancelled() && steps.cache-openusd.outputs.cache-hit != 'true' && (steps.build-openusd.outcome == 'success' || steps.cache-openusd.outputs.cache-matched-key != '') }}
+        uses: actions/cache/save@v6
         with:
           path: third_party/OpenUSD-SDK
-          key: openusd-${{ runner.os }}-${{ github.event.inputs.openusd_tag || 'v26.11' }}-py311-mtlx-noimg-v1
+          key: openusd-${{ github.event.inputs.openusd_tag || 'v26.11' }}-mtlx-win64-vs2026-v1
 
       - name: Fetch MDL SDK & build NVIDIA usd-mdl with patch
         shell: pwsh
         run: |
           $work = "$env:RUNNER_TEMP\sdk_build"
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
           $mdlUrl = "${{ github.event.inputs.mdl_sdk_url || 'https://github.com/NVIDIA/MDL-SDK/releases/download/2026.0.2/mdl-sdk-2026.0.2-391700.2276-nt-x86-64.zip' }}"
           $mdlZip = "$work\mdl-sdk.zip"
           Invoke-WebRequest -Uri $mdlUrl -OutFile $mdlZip -UseBasicParsing
@@ -87,17 +90,24 @@ jobs:
           $outUsd = (Resolve-Path "third_party/OpenUSD-SDK").Path.Replace('\', '/')
           $tbbDir = "$outUsd/lib/cmake/TBB"
           $mtlxDir = "$outUsd/lib/cmake/MaterialX"
+          $mdlFwd = $mdlDir.Replace('\', '/')
+          $mdlConfigDir = "$mdlFwd/share/mdl"
           if (-not (Test-Path -LiteralPath "$tbbDir/TBBConfig.cmake")) {
             throw "TBBConfig.cmake not found under $tbbDir"
           }
+          if (-not (Test-Path -LiteralPath "$mdlConfigDir/mdl-config.cmake")) {
+            throw "mdl-config.cmake not found under $mdlConfigDir"
+          }
+          $pyExe = (python -c "import sys; print(sys.executable)").Replace('\', '/')
           New-Item -ItemType Directory -Path "third_party/usd-mdl" -Force | Out-Null
           $outMdlPlug = (Resolve-Path "third_party/usd-mdl").Path.Replace('\', '/')
           cmake -S "$work/usd-mdl" -B "$work/usd-mdl-build" -A x64 `
-            "-DCMAKE_PREFIX_PATH=$outUsd;$outUsd/lib/cmake" `
+            "-DCMAKE_PREFIX_PATH=$outUsd;$outUsd/lib/cmake;$mdlFwd;$mdlConfigDir" `
             "-Dpxr_DIR=$outUsd" `
             "-DTBB_DIR=$tbbDir" `
             "-DMaterialX_DIR=$mtlxDir" `
-            "-DMDL_SDK_DIR=$($mdlDir.Replace('\', '/'))" `
+            "-Dmdl_DIR=$mdlConfigDir" `
+            "-DPython3_EXECUTABLE=$pyExe" `
             "-DCMAKE_INSTALL_PREFIX=$outMdlPlug"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build "$work/usd-mdl-build" --config Release
@@ -138,6 +148,7 @@ jobs:
           $pkgDir = "$env:RUNNER_TEMP\sdk_pkg"
           New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
           $archive = "$pkgDir/usdcomposer-sdk-openusd26.11-usdmdl-win64.zip"
+          $ProgressPreference = 'SilentlyContinue'
           Compress-Archive -Path "third_party/OpenUSD-SDK", "third_party/usd-mdl" -DestinationPath $archive -Force
           $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  usdcomposer-sdk-openusd26.11-usdmdl-win64.zip" | Set-Content -LiteralPath "$archive.sha256" -Encoding ASCII

@@ -208,13 +208,22 @@ try {
                 $tbbDir = "$usdFwd/lib/cmake/TBB"
                 $mtlxDir = "$usdFwd/lib/cmake/MaterialX"
                 $mdlFwd = $MdlSdkDir.Replace('\', '/')
+                $mdlConfigDir = "$mdlFwd/share/mdl"
                 $mdlPlugFwd = $UsdMdlDir.Replace('\', '/')
+                $pyFwd = $PythonExe.Replace('\', '/')
+                if (-not (Test-Path -LiteralPath "$tbbDir/TBBConfig.cmake")) {
+                    throw "TBBConfig.cmake not found under $tbbDir"
+                }
+                if (-not (Test-Path -LiteralPath "$mdlConfigDir/mdl-config.cmake")) {
+                    throw "mdl-config.cmake not found under $mdlConfigDir"
+                }
                 cmake -S $srcMdlPlug -B $mdlPlugBuild @genArgs -A x64 `
-                    "-DCMAKE_PREFIX_PATH=$usdFwd;$usdFwd/lib/cmake" `
+                    "-DCMAKE_PREFIX_PATH=$usdFwd;$usdFwd/lib/cmake;$mdlFwd;$mdlConfigDir" `
                     "-Dpxr_DIR=$usdFwd" `
                     "-DTBB_DIR=$tbbDir" `
                     "-DMaterialX_DIR=$mtlxDir" `
-                    "-DMDL_SDK_DIR=$mdlFwd" `
+                    "-Dmdl_DIR=$mdlConfigDir" `
+                    "-DPython3_EXECUTABLE=$pyFwd" `
                     "-DCMAKE_INSTALL_PREFIX=$mdlPlugFwd"
                 if ($LASTEXITCODE -ne 0) { throw "usd-mdl CMake configure failed." }
                 cmake --build $mdlPlugBuild --config Release
@@ -340,6 +349,7 @@ try {
         "-DPython3_EXECUTABLE=$PythonExe" `
         "-DTBB_DIR=$($OpenUsdDir.Replace('\', '/'))/lib/cmake/TBB" `
         "-DMaterialX_DIR=$($OpenUsdDir.Replace('\', '/'))/lib/cmake/MaterialX" `
+        "-Dmdl_DIR=$($MdlSdkDir.Replace('\', '/'))/share/mdl" `
         "-DUC_ENABLE_OPTIX=$OptixSwitch"
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
 

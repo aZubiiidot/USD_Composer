@@ -33,15 +33,18 @@ constexpr GLenum kGL_TEXTURE0 = 0x84C0;
 constexpr GLenum kGL_TEXTURE6 = 0x84C6;
 constexpr GLenum kGL_TEXTURE7 = 0x84C7;
 constexpr GLenum kGL_TEXTURE_2D_ARRAY = 0x8C1A;
+constexpr GLenum kGL_STREAM_DRAW = 0x88E0;
 constexpr GLbitfield kGL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT = 0x00000001;
 constexpr GLbitfield kGL_COMMAND_BARRIER_BIT = 0x00000040;
 
 typedef void(APIENTRY* PFN_glBindTexture)(GLenum target, GLuint texture);
 typedef void(APIENTRY* PFN_glDrawArrays)(GLenum mode, GLint first, GLsizei count);
+typedef void(APIENTRY* PFN_glDrawArraysInstanced)(GLenum mode, GLint first, GLsizei count, GLsizei instancecount);
 typedef void(APIENTRY* PFN_glCullFace)(GLenum mode);
 typedef void(APIENTRY* PFN_glFrontFace)(GLenum mode);
 typedef void(APIENTRY* PFN_glActiveTexture)(GLenum texture);
 typedef void(APIENTRY* PFN_glBindBuffer)(GLenum target, GLuint buffer);
+typedef void(APIENTRY* PFN_glBufferData)(GLenum target, GLsizeiptr size, const void* data, GLenum usage);
 typedef void(APIENTRY* PFN_glBufferSubData)(GLenum target, GLintptr offset, GLsizeiptr size, const void* data);
 typedef void(APIENTRY* PFN_glUseProgram)(GLuint program);
 typedef void(APIENTRY* PFN_glUniform1i)(GLint location, GLint v0);
@@ -65,10 +68,12 @@ struct GLDispatchProcs {
     bool valid = false;
     PFN_glBindTexture BindTexture = nullptr;
     PFN_glDrawArrays DrawArrays = nullptr;
+    PFN_glDrawArraysInstanced DrawArraysInstanced = nullptr;
     PFN_glCullFace CullFace = nullptr;
     PFN_glFrontFace FrontFace = nullptr;
     PFN_glActiveTexture ActiveTexture = nullptr;
     PFN_glBindBuffer BindBuffer = nullptr;
+    PFN_glBufferData BufferData = nullptr;
     PFN_glBufferSubData BufferSubData = nullptr;
     PFN_glUseProgram UseProgram = nullptr;
     PFN_glUniform1i Uniform1i = nullptr;
@@ -114,10 +119,12 @@ static GLDispatchProcs load_procs_for_current_ctx() {
     bool ok = true;
     ok &= load_proc(p.BindTexture, "glBindTexture", gl_mod);
     ok &= load_proc(p.DrawArrays, "glDrawArrays", gl_mod);
+    ok &= load_proc(p.DrawArraysInstanced, "glDrawArraysInstanced", gl_mod);
     ok &= load_proc(p.CullFace, "glCullFace", gl_mod);
     ok &= load_proc(p.FrontFace, "glFrontFace", gl_mod);
     ok &= load_proc(p.ActiveTexture, "glActiveTexture", gl_mod);
     ok &= load_proc(p.BindBuffer, "glBindBuffer", gl_mod);
+    ok &= load_proc(p.BufferData, "glBufferData", gl_mod);
     ok &= load_proc(p.BufferSubData, "glBufferSubData", gl_mod);
     ok &= load_proc(p.UseProgram, "glUseProgram", gl_mod);
     ok &= load_proc(p.Uniform1i, "glUniform1i", gl_mod);
@@ -535,7 +542,8 @@ std::tuple<bool, uint32_t> gl_batch_draw_translucent(
         const uint32_t tex_arr = m[4];
         const uint32_t norm_arr = m[5];
         const uint32_t scalar_arr = m[6];
-        const bool is_double_sided = (m[7] != 0u);
+        const bool is_double_sided = ((m[7] & 1u) != 0u);
+        const bool single_pass_only = ((m[7] & 2u) != 0u);
 
         if (tex_arr != last_tex) {
             gl.ActiveTexture(kGL_TEXTURE0);
@@ -577,7 +585,7 @@ std::tuple<bool, uint32_t> gl_batch_draw_translucent(
             gl.Uniform1f(locs.batch_extent, mats[25]);
         }
 
-        if (dual_pass) {
+        if (dual_pass && !single_pass_only) {
             glEnable(GL_CULL_FACE);
             if (locs.is_backface != -1) {
                 gl.Uniform1i(locs.is_backface, 1);
@@ -591,6 +599,9 @@ std::tuple<bool, uint32_t> gl_batch_draw_translucent(
             gl.DrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vert_count));
             draws_done += 2u;
         } else {
+            if (dual_pass && locs.is_backface != -1) {
+                gl.Uniform1i(locs.is_backface, 0);
+            }
             if (is_double_sided) {
                 glDisable(GL_CULL_FACE);
             } else {
@@ -616,6 +627,166 @@ std::tuple<bool, uint32_t> gl_batch_draw_translucent(
     return {true, draws_done};
 }
 
+std::tuple<bool, uint32_t> gl_batch_draw_translucent_instanced(
+    const TranslucentDrawLocs& locs,
+    bool dual_pass,
+    uint32_t stream_vbo,
+    const uint32_t* meta_u32,
+    const float* extent_f32,
+    uint32_t num_draws,
+    const float* all_inst_mats_f32,
+    uint32_t total_inst_mats
+) {
+    GLDispatchProcs gl;
+    if (!get_current_procs(gl) || stream_vbo == 0u) {
+        return {false, 0u};
+    }
+    if (num_draws == 0u || meta_u32 == nullptr || extent_f32 == nullptr || all_inst_mats_f32 == nullptr || total_inst_mats == 0u) {
+        return {true, 0u};
+    }
+
+    GLboolean prev_cull_enabled = glIsEnabled(GL_CULL_FACE);
+    GLint prev_front_face = GL_CCW;
+    GLint prev_cull_mode = GL_BACK;
+    glGetIntegerv(GL_FRONT_FACE, &prev_front_face);
+    glGetIntegerv(GL_CULL_FACE_MODE, &prev_cull_mode);
+
+    gl.BindBuffer(kGL_ARRAY_BUFFER, stream_vbo);
+    gl.BufferData(
+        kGL_ARRAY_BUFFER,
+        static_cast<GLsizeiptr>(static_cast<size_t>(total_inst_mats) * 64u),
+        all_inst_mats_f32,
+        kGL_STREAM_DRAW
+    );
+
+    if (locs.use_instancing != -1) {
+        gl.Uniform1i(locs.use_instancing, 1);
+    }
+    if (!dual_pass) {
+        if (locs.is_backface != -1) {
+            gl.Uniform1i(locs.is_backface, 0);
+        }
+        gl.CullFace(GL_BACK);
+    }
+
+    uint32_t last_tex = 0xFFFFFFFFu;
+    uint32_t last_norm = 0xFFFFFFFFu;
+    uint32_t last_scalar = 0xFFFFFFFFu;
+    uint32_t last_cw = 0xFFFFFFFFu;
+    uint32_t draws_done = 0u;
+
+    for (uint32_t i = 0u; i < num_draws; ++i) {
+        const uint32_t* m = meta_u32 + static_cast<size_t>(i) * 10u;
+        const uint32_t vao = m[0];
+        const uint32_t vert_count = m[2];
+        const uint32_t inst_offset = m[8];
+        const uint32_t inst_count = m[9];
+        if (vao == 0u || vert_count == 0u || inst_count == 0u || inst_offset + inst_count > total_inst_mats) {
+            continue;
+        }
+        const uint32_t mat_id = m[1];
+        const uint32_t is_cw = m[3];
+        const uint32_t tex_arr = m[4];
+        const uint32_t norm_arr = m[5];
+        const uint32_t scalar_arr = m[6];
+        const bool is_double_sided = ((m[7] & 1u) != 0u);
+        const bool single_pass_only = ((m[7] & 2u) != 0u);
+
+        if (tex_arr != last_tex) {
+            gl.ActiveTexture(kGL_TEXTURE0);
+            gl.BindTexture(kGL_TEXTURE_2D_ARRAY, tex_arr);
+            if (locs.has_tex_array != -1) {
+                gl.Uniform1i(locs.has_tex_array, tex_arr != 0u ? 1 : 0);
+            }
+            last_tex = tex_arr;
+        }
+        if (locs.has_norm_array != -1 && norm_arr != last_norm) {
+            gl.ActiveTexture(kGL_TEXTURE6);
+            gl.BindTexture(kGL_TEXTURE_2D_ARRAY, norm_arr);
+            gl.Uniform1i(locs.has_norm_array, norm_arr != 0u ? 1 : 0);
+            last_norm = norm_arr;
+        }
+        if (locs.has_scalar_array != -1 && scalar_arr != last_scalar) {
+            gl.ActiveTexture(kGL_TEXTURE7);
+            gl.BindTexture(kGL_TEXTURE_2D_ARRAY, scalar_arr);
+            gl.Uniform1i(locs.has_scalar_array, scalar_arr != 0u ? 1 : 0);
+            last_scalar = scalar_arr;
+        }
+        if (is_cw != last_cw) {
+            gl.FrontFace(is_cw != 0u ? GL_CW : GL_CCW);
+            last_cw = is_cw;
+        }
+
+        gl.BindVertexArray(vao);
+        gl.BindBuffer(kGL_ARRAY_BUFFER, stream_vbo);
+        const size_t base_off = static_cast<size_t>(inst_offset) * 64u;
+        for (GLuint col = 0u; col < 4u; ++col) {
+            const GLuint loc = 5u + col;
+            gl.EnableVertexAttribArray(loc);
+            gl.VertexAttribPointer(
+                loc,
+                4,
+                GL_FLOAT,
+                GL_FALSE,
+                64,
+                reinterpret_cast<const void*>(base_off + static_cast<size_t>(col) * 16u)
+            );
+            gl.VertexAttribDivisor(loc, 1u);
+        }
+        if (locs.material_id != -1) {
+            gl.Uniform1ui(locs.material_id, mat_id);
+        }
+        if (locs.batch_extent != -1) {
+            gl.Uniform1f(locs.batch_extent, extent_f32[i]);
+        }
+
+        if (dual_pass && !single_pass_only) {
+            glEnable(GL_CULL_FACE);
+            if (locs.is_backface != -1) {
+                gl.Uniform1i(locs.is_backface, 1);
+            }
+            gl.CullFace(GL_FRONT);
+            gl.DrawArraysInstanced(GL_TRIANGLES, 0, static_cast<GLsizei>(vert_count), static_cast<GLsizei>(inst_count));
+            if (locs.is_backface != -1) {
+                gl.Uniform1i(locs.is_backface, 0);
+            }
+            gl.CullFace(GL_BACK);
+            gl.DrawArraysInstanced(GL_TRIANGLES, 0, static_cast<GLsizei>(vert_count), static_cast<GLsizei>(inst_count));
+            draws_done += 2u;
+        } else {
+            if (dual_pass && locs.is_backface != -1) {
+                gl.Uniform1i(locs.is_backface, 0);
+            }
+            if (is_double_sided) {
+                glDisable(GL_CULL_FACE);
+            } else {
+                glEnable(GL_CULL_FACE);
+                gl.CullFace(GL_BACK);
+            }
+            gl.DrawArraysInstanced(GL_TRIANGLES, 0, static_cast<GLsizei>(vert_count), static_cast<GLsizei>(inst_count));
+            ++draws_done;
+        }
+        unbind_mat4_attrib(gl, 5u);
+    }
+
+    gl.BindVertexArray(0u);
+    gl.BindBuffer(kGL_ARRAY_BUFFER, 0u);
+    gl.ActiveTexture(kGL_TEXTURE7);
+    gl.BindTexture(kGL_TEXTURE_2D_ARRAY, 0u);
+    gl.ActiveTexture(kGL_TEXTURE6);
+    gl.BindTexture(kGL_TEXTURE_2D_ARRAY, 0u);
+    gl.ActiveTexture(kGL_TEXTURE0);
+    gl.BindTexture(kGL_TEXTURE_2D_ARRAY, 0u);
+    gl.FrontFace(static_cast<GLenum>(prev_front_face));
+    gl.CullFace(static_cast<GLenum>(prev_cull_mode));
+    if (prev_cull_enabled) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    if (locs.use_instancing != -1) {
+        gl.Uniform1i(locs.use_instancing, 0);
+    }
+
+    return {true, draws_done};
+}
+
 #else
 
 bool has_gl_batch_dispatch() { return false; }
@@ -637,6 +808,12 @@ std::tuple<bool, uint32_t, uint32_t> gl_batch_draw_gbuf(
 
 std::tuple<bool, uint32_t> gl_batch_draw_translucent(
     const TranslucentDrawLocs&, bool, const uint32_t*, const float*, uint32_t
+) {
+    return {false, 0u};
+}
+
+std::tuple<bool, uint32_t> gl_batch_draw_translucent_instanced(
+    const TranslucentDrawLocs&, bool, uint32_t, const uint32_t*, const float*, uint32_t, const float*, uint32_t
 ) {
     return {false, 0u};
 }

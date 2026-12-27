@@ -21,8 +21,12 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <regex>
 #include <sstream>
+#ifdef UC_HAS_OPTIX
+#include <cuda_runtime.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -45,6 +49,505 @@ inline uint64_t fnv1a_64(const std::string& s) {
         h *= 1099511628211ull;
     }
     return h;
+}
+
+inline void fnv1a_128(const std::string& s, uint64_t& h1, uint64_t& h2) {
+    h1 = 14695981039346656037ull;
+    h2 = 0x9e3779b97f4a7c15ull;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const uint64_t c = static_cast<unsigned char>(s[i]);
+        h1 ^= c;
+        h1 *= 1099511628211ull;
+        h2 ^= c + (i * 1315423911ull);
+        h2 *= 1099511628211ull;
+        h2 = (h2 << 13) | (h2 >> 51);
+    }
+}
+
+std::string hash_to_hex128(const std::string& s) {
+    uint64_t a = 0, b = 0;
+    fnv1a_128(s, a, b);
+    std::ostringstream os;
+    os << std::hex;
+    os.width(16);
+    os.fill('0');
+    os << a;
+    os.width(16);
+    os.fill('0');
+    os << b;
+    return os.str();
+}
+
+struct ArgFieldDesc {
+    std::string name;
+    uint32_t offset = 0;
+    uint32_t byte_size = 0;
+    int32_t value_kind = 0;
+    int32_t atomic_kind = 0;
+    uint32_t vec_len = 1;
+};
+
+static std::string get_env_utf8(const char* name) {
+#ifdef _WIN32
+    if (!name || !*name) return {};
+    std::wstring wname(name, name + std::strlen(name));
+    wchar_t buf[32768] = {};
+    DWORD len = GetEnvironmentVariableW(wname.c_str(), buf, 32768);
+    if (len > 0 && len < 32768) {
+        return uc_path::fs_path_to_utf8(std::wstring(buf, len));
+    }
+#endif
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
+static std::pair<uint64_t, uint64_t> stat_file_sig(const std::string& p) {
+    if (p.empty()) return {0u, 0u};
+    std::error_code ec;
+    fs::path fp = uc_path::utf8_to_fs_path(p);
+    if (!fs::is_regular_file(fp, ec)) return {0u, 0u};
+    uint64_t fsz = static_cast<uint64_t>(fs::file_size(fp, ec));
+    if (ec) fsz = 0u;
+    auto ft = fs::last_write_time(fp, ec);
+    uint64_t mtime = ec ? 0u : static_cast<uint64_t>(ft.time_since_epoch().count());
+    return {mtime, fsz};
+}
+
+static fs::path resolve_mdl_ptx_cache_dir(const std::string& hint_dir) {
+    std::string env_dir = get_env_utf8("USD_COMPOSER_MDL_PTX_CACHE_DIR");
+    if (!env_dir.empty()) {
+        std::string low = env_dir;
+        for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (low == "off" || low == "0" || low == "none" || low == "disabled") {
+            return {};
+        }
+        return uc_path::utf8_to_fs_path(env_dir);
+    }
+    auto find_repo = [](fs::path base) -> fs::path {
+        for (int i = 0; i < 6 && !base.empty(); ++i) {
+            std::error_code ec;
+            if (fs::is_directory(base / "usd_composer" / "renderer", ec)) {
+                return base / "shader_cache" / "mdl_ptx";
+            }
+            fs::path p = base.parent_path();
+            if (p == base) break;
+            base = p;
+        }
+        return {};
+    };
+    std::string self_d = uc_path::module_dir_utf8(reinterpret_cast<const void*>(&resolve_mdl_ptx_cache_dir));
+    if (!self_d.empty()) {
+        fs::path cand = find_repo(uc_path::utf8_to_fs_path(self_d));
+        if (!cand.empty()) return cand;
+    }
+    if (!hint_dir.empty()) {
+        fs::path cand = find_repo(uc_path::utf8_to_fs_path(hint_dir));
+        if (!cand.empty()) return cand;
+    }
+    std::error_code ec;
+    fs::path cand = find_repo(fs::current_path(ec));
+    if (!cand.empty()) return cand;
+    std::string local_app = get_env_utf8("LOCALAPPDATA");
+    if (!local_app.empty()) {
+        return uc_path::utf8_to_fs_path(local_app) / "USDComposer" / "shader_cache" / "mdl_ptx";
+    }
+    return {};
+}
+
+class BinWriter {
+public:
+    std::vector<uint8_t> buf;
+    template <typename T>
+    void write_pod(const T& v) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + sizeof(T));
+    }
+    void write_str(const std::string& s) {
+        uint32_t n = static_cast<uint32_t>(s.size());
+        write_pod(n);
+        if (n > 0) buf.insert(buf.end(), s.data(), s.data() + n);
+    }
+    void write_u8_vec(const std::vector<uint8_t>& v) {
+        uint32_t n = static_cast<uint32_t>(v.size());
+        write_pod(n);
+        if (n > 0) buf.insert(buf.end(), v.begin(), v.end());
+    }
+    void write_f32_vec(const std::vector<float>& v) {
+        uint32_t n = static_cast<uint32_t>(v.size());
+        write_pod(n);
+        if (n > 0) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(v.data());
+            buf.insert(buf.end(), p, p + static_cast<size_t>(n) * sizeof(float));
+        }
+    }
+    void write_i32_vec(const std::vector<int32_t>& v) {
+        uint32_t n = static_cast<uint32_t>(v.size());
+        write_pod(n);
+        if (n > 0) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(v.data());
+            buf.insert(buf.end(), p, p + static_cast<size_t>(n) * sizeof(int32_t));
+        }
+    }
+};
+
+class BinReader {
+public:
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    size_t pos = 0;
+    bool read_bytes(void* dst, size_t n) {
+        if (n > size - pos) return false;
+        if (n > 0) std::memcpy(dst, data + pos, n);
+        pos += n;
+        return true;
+    }
+    template <typename T>
+    bool read_pod(T& out) {
+        return read_bytes(&out, sizeof(T));
+    }
+    bool read_str(std::string& out, uint32_t max_len = 64u * 1024u * 1024u) {
+        uint32_t n = 0;
+        if (!read_pod(n) || n > max_len || n > size - pos) return false;
+        out.assign(reinterpret_cast<const char*>(data + pos), n);
+        pos += n;
+        return true;
+    }
+    bool read_u8_vec(std::vector<uint8_t>& out, uint32_t max_len = 64u * 1024u * 1024u) {
+        uint32_t n = 0;
+        if (!read_pod(n) || n > max_len || n > size - pos) return false;
+        out.assign(data + pos, data + pos + n);
+        pos += n;
+        return true;
+    }
+    bool read_f32_vec(std::vector<float>& out, uint32_t max_cnt = 16u * 1024u * 1024u) {
+        uint32_t n = 0;
+        if (!read_pod(n) || n > max_cnt) return false;
+        size_t bytes = static_cast<size_t>(n) * sizeof(float);
+        if (bytes > size - pos) return false;
+        out.resize(n);
+        if (bytes > 0) std::memcpy(out.data(), data + pos, bytes);
+        pos += bytes;
+        return true;
+    }
+    bool read_i32_vec(std::vector<int32_t>& out, uint32_t max_cnt = 16u * 1024u * 1024u) {
+        uint32_t n = 0;
+        if (!read_pod(n) || n > max_cnt) return false;
+        size_t bytes = static_cast<size_t>(n) * sizeof(int32_t);
+        if (bytes > size - pos) return false;
+        out.resize(n);
+        if (bytes > 0) std::memcpy(out.data(), data + pos, bytes);
+        pos += bytes;
+        return true;
+    }
+};
+
+static bool write_mdl_ptx_cache(
+    const fs::path& cache_file,
+    const std::string& full_key,
+    const MdlPtxCompileResult& res,
+    const std::vector<std::vector<ArgFieldDesc>>& slot_fields
+) {
+    if (res.ptx_code.empty()) return false;
+    std::error_code ec;
+    fs::create_directories(cache_file.parent_path(), ec);
+    if (ec) return false;
+
+    BinWriter w;
+    const char magic[8] = {'U', 'C', 'P', 'T', 'X', '0', '0', '1'};
+    w.buf.insert(w.buf.end(), magic, magic + 8);
+    uint32_t ver = 1u;
+    w.write_pod(ver);
+    w.write_str(full_key);
+    w.write_str(res.ptx_code);
+    w.write_str(res.ro_segment_name);
+    w.write_u8_vec(res.ro_data);
+
+    uint32_t n_callables = static_cast<uint32_t>(res.callable_names.size());
+    w.write_pod(n_callables);
+    for (const auto& cn : res.callable_names) w.write_str(cn);
+
+    uint32_t n_tex = static_cast<uint32_t>(res.textures.size());
+    w.write_pod(n_tex);
+    for (const auto& t : res.textures) {
+        w.write_pod(t.index);
+        w.write_str(t.db_name);
+        w.write_str(t.image_file);
+        w.write_pod(t.shape);
+        w.write_pod(t.gamma);
+        uint8_t uvt = t.is_uvtile ? 1u : 0u;
+        w.write_pod(uvt);
+        uint32_t n_uv = static_cast<uint32_t>(t.uvtile_files.size());
+        w.write_pod(n_uv);
+        for (const auto& uf : t.uvtile_files) w.write_str(uf);
+        w.write_i32_vec(t.uvtile_u);
+        w.write_i32_vec(t.uvtile_v);
+        w.write_pod(t.df_rx);
+        w.write_pod(t.df_ry);
+        w.write_pod(t.df_rz);
+        w.write_pod(t.df_channels);
+        w.write_str(t.df_pixel_type);
+        w.write_f32_vec(t.df_data);
+    }
+
+    uint32_t n_lp = static_cast<uint32_t>(res.light_profiles.size());
+    w.write_pod(n_lp);
+    for (const auto& lp : res.light_profiles) {
+        w.write_pod(lp.index);
+        uint8_t vld = lp.valid ? 1u : 0u;
+        w.write_pod(vld);
+        w.write_str(lp.db_name);
+        w.write_pod(lp.res_theta);
+        w.write_pod(lp.res_phi);
+        w.write_pod(lp.theta_start);
+        w.write_pod(lp.phi_start);
+        w.write_pod(lp.theta_delta);
+        w.write_pod(lp.phi_delta);
+        w.write_pod(lp.candela_multiplier);
+        w.write_pod(lp.total_power);
+        w.write_f32_vec(lp.eval_data);
+        w.write_f32_vec(lp.cdf_data);
+    }
+
+    uint32_t n_bm = static_cast<uint32_t>(res.bsdf_measurements.size());
+    w.write_pod(n_bm);
+    for (const auto& bm : res.bsdf_measurements) {
+        w.write_pod(bm.index);
+        w.write_str(bm.db_name);
+        for (int p = 0; p < 2; ++p) {
+            const auto& pt = bm.parts[p];
+            uint8_t hd = pt.has_data ? 1u : 0u;
+            w.write_pod(hd);
+            w.write_pod(pt.res_theta);
+            w.write_pod(pt.res_phi);
+            w.write_pod(pt.num_channels);
+            w.write_pod(pt.max_albedo);
+            w.write_f32_vec(pt.eval_data);
+            w.write_f32_vec(pt.sample_data);
+            w.write_f32_vec(pt.albedo_data);
+        }
+    }
+
+    uint32_t n_slots = static_cast<uint32_t>(res.slots.size());
+    w.write_pod(n_slots);
+    for (size_t si = 0; si < res.slots.size(); ++si) {
+        const auto& s = res.slots[si];
+        w.write_str(s.base_fname);
+        uint8_t flags = (s.has_bsdf ? 1u : 0u)
+            | (s.has_bsdf_aux ? 2u : 0u)
+            | (s.has_emission_edf ? 4u : 0u)
+            | (s.has_emission_intensity_expr ? 8u : 0u)
+            | (s.emission_intensity_is_const ? 16u : 0u)
+            | (s.has_cutout_expr ? 32u : 0u)
+            | (s.cutout_is_const ? 64u : 0u)
+            | (s.cutout_uv0_only ? 128u : 0u);
+        w.write_pod(flags);
+        uint8_t tw = s.thin_walled ? 1u : 0u;
+        w.write_pod(tw);
+        w.write_pod(s.emission_intensity_const[0]);
+        w.write_pod(s.emission_intensity_const[1]);
+        w.write_pod(s.emission_intensity_const[2]);
+        w.write_pod(s.cutout_const);
+        w.write_pod(s.cutout_tex_idx);
+        w.write_pod(s.cutout_tex_chan);
+        w.write_pod(s.bsdf_func_index);
+        w.write_pod(s.bsdf_aux_func_index);
+        w.write_pod(s.edf_func_index);
+        w.write_pod(s.emission_intensity_func_index);
+        w.write_pod(s.cutout_func_index);
+        w.write_pod(s.ro_segment_offset);
+        w.write_u8_vec(s.initial_arg_block);
+
+        const auto& flds = (si < slot_fields.size()) ? slot_fields[si] : std::vector<ArgFieldDesc>{};
+        uint32_t nf = static_cast<uint32_t>(flds.size());
+        w.write_pod(nf);
+        for (const auto& fd : flds) {
+            w.write_str(fd.name);
+            w.write_pod(fd.offset);
+            w.write_pod(fd.byte_size);
+            w.write_pod(fd.value_kind);
+            w.write_pod(fd.atomic_kind);
+            w.write_pod(fd.vec_len);
+        }
+    }
+
+    const char tail_magic[8] = {'U', 'C', 'P', 'T', 'X', 'E', 'N', 'D'};
+    w.buf.insert(w.buf.end(), tail_magic, tail_magic + 8);
+
+#ifdef _WIN32
+    const DWORD pid = GetCurrentProcessId();
+#else
+    const uint32_t pid = 0;
+#endif
+    fs::path tmp_file = cache_file;
+    tmp_file += L"." + std::to_wstring(pid) + L".tmp";
+    {
+        std::ofstream ofs(tmp_file, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) return false;
+        ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            fs::remove(tmp_file, ec);
+            return false;
+        }
+    }
+#ifdef _WIN32
+    if (!MoveFileExW(tmp_file.c_str(), cache_file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fs::remove(tmp_file, ec);
+        return false;
+    }
+#else
+    fs::rename(tmp_file, cache_file, ec);
+    if (ec) {
+        fs::remove(tmp_file, ec);
+        return false;
+    }
+#endif
+    return true;
+}
+
+static bool read_mdl_ptx_cache(
+    const fs::path& cache_file,
+    const std::string& expected_full_key,
+    MdlPtxCompileResult& out,
+    std::vector<std::vector<ArgFieldDesc>>& out_slot_fields
+) {
+    out = MdlPtxCompileResult{};
+    out_slot_fields.clear();
+    std::error_code ec;
+    if (!fs::is_regular_file(cache_file, ec)) return false;
+    const uint64_t fsz = static_cast<uint64_t>(fs::file_size(cache_file, ec));
+    if (ec || fsz < 32u || fsz > 256ull * 1024ull * 1024ull) return false;
+
+    std::vector<uint8_t> bytes(static_cast<size_t>(fsz));
+    {
+        std::ifstream ifs(cache_file, std::ios::binary);
+        if (!ifs.is_open()) return false;
+        if (!ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(fsz))) return false;
+    }
+
+    BinReader r{bytes.data(), bytes.size(), 0};
+    char magic[8] = {};
+    uint32_t ver = 0;
+    std::string stored_key;
+    if (!r.read_bytes(magic, 8) || std::memcmp(magic, "UCPTX001", 8) != 0) return false;
+    if (!r.read_pod(ver) || ver != 1u) return false;
+    if (!r.read_str(stored_key, 8u * 1024u * 1024u) || stored_key != expected_full_key) return false;
+    if (!r.read_str(out.ptx_code) || out.ptx_code.empty()) return false;
+    if (!r.read_str(out.ro_segment_name, 65536u)) return false;
+    if (!r.read_u8_vec(out.ro_data)) return false;
+
+    uint32_t n_callables = 0;
+    if (!r.read_pod(n_callables) || n_callables > 262144u) return false;
+    out.callable_names.resize(n_callables);
+    for (uint32_t i = 0; i < n_callables; ++i) {
+        if (!r.read_str(out.callable_names[i], 65536u)) return false;
+    }
+
+    uint32_t n_tex = 0;
+    if (!r.read_pod(n_tex) || n_tex > 131072u) return false;
+    out.textures.resize(n_tex);
+    for (uint32_t i = 0; i < n_tex; ++i) {
+        auto& t = out.textures[i];
+        uint8_t uvt = 0;
+        uint32_t n_uv = 0;
+        if (!r.read_pod(t.index) || !r.read_str(t.db_name, 65536u) || !r.read_str(t.image_file, 65536u)
+            || !r.read_pod(t.shape) || !r.read_pod(t.gamma) || !r.read_pod(uvt) || !r.read_pod(n_uv)
+            || n_uv > 4096u) {
+            return false;
+        }
+        t.is_uvtile = (uvt != 0u);
+        t.uvtile_files.resize(n_uv);
+        for (uint32_t u = 0; u < n_uv; ++u) {
+            if (!r.read_str(t.uvtile_files[u], 65536u)) return false;
+        }
+        if (!r.read_i32_vec(t.uvtile_u, 4096u) || !r.read_i32_vec(t.uvtile_v, 4096u)) return false;
+        if (!r.read_pod(t.df_rx) || !r.read_pod(t.df_ry) || !r.read_pod(t.df_rz)
+            || !r.read_pod(t.df_channels) || !r.read_str(t.df_pixel_type, 256u)
+            || !r.read_f32_vec(t.df_data)) {
+            return false;
+        }
+    }
+
+    uint32_t n_lp = 0;
+    if (!r.read_pod(n_lp) || n_lp > 65536u) return false;
+    out.light_profiles.resize(n_lp);
+    for (uint32_t i = 0; i < n_lp; ++i) {
+        auto& lp = out.light_profiles[i];
+        uint8_t vld = 0;
+        if (!r.read_pod(lp.index) || !r.read_pod(vld) || !r.read_str(lp.db_name, 65536u)
+            || !r.read_pod(lp.res_theta) || !r.read_pod(lp.res_phi)
+            || !r.read_pod(lp.theta_start) || !r.read_pod(lp.phi_start)
+            || !r.read_pod(lp.theta_delta) || !r.read_pod(lp.phi_delta)
+            || !r.read_pod(lp.candela_multiplier) || !r.read_pod(lp.total_power)
+            || !r.read_f32_vec(lp.eval_data) || !r.read_f32_vec(lp.cdf_data)) {
+            return false;
+        }
+        lp.valid = (vld != 0u);
+    }
+
+    uint32_t n_bm = 0;
+    if (!r.read_pod(n_bm) || n_bm > 65536u) return false;
+    out.bsdf_measurements.resize(n_bm);
+    for (uint32_t i = 0; i < n_bm; ++i) {
+        auto& bm = out.bsdf_measurements[i];
+        if (!r.read_pod(bm.index) || !r.read_str(bm.db_name, 65536u)) return false;
+        for (int p = 0; p < 2; ++p) {
+            auto& pt = bm.parts[p];
+            uint8_t hd = 0;
+            if (!r.read_pod(hd) || !r.read_pod(pt.res_theta) || !r.read_pod(pt.res_phi)
+                || !r.read_pod(pt.num_channels) || !r.read_pod(pt.max_albedo)
+                || !r.read_f32_vec(pt.eval_data) || !r.read_f32_vec(pt.sample_data) || !r.read_f32_vec(pt.albedo_data)) {
+                return false;
+            }
+            pt.has_data = (hd != 0u);
+        }
+    }
+
+    uint32_t n_slots = 0;
+    if (!r.read_pod(n_slots) || n_slots > 65536u) return false;
+    out.slots.resize(n_slots);
+    out_slot_fields.resize(n_slots);
+    for (uint32_t si = 0; si < n_slots; ++si) {
+        auto& s = out.slots[si];
+        uint8_t flags = 0, tw = 0;
+        if (!r.read_str(s.base_fname, 65536u) || !r.read_pod(flags) || !r.read_pod(tw)
+            || !r.read_pod(s.emission_intensity_const[0]) || !r.read_pod(s.emission_intensity_const[1])
+            || !r.read_pod(s.emission_intensity_const[2]) || !r.read_pod(s.cutout_const)
+            || !r.read_pod(s.cutout_tex_idx) || !r.read_pod(s.cutout_tex_chan)
+            || !r.read_pod(s.bsdf_func_index) || !r.read_pod(s.bsdf_aux_func_index)
+            || !r.read_pod(s.edf_func_index) || !r.read_pod(s.emission_intensity_func_index)
+            || !r.read_pod(s.cutout_func_index) || !r.read_pod(s.ro_segment_offset)
+            || !r.read_u8_vec(s.initial_arg_block)) {
+            return false;
+        }
+        s.has_bsdf = ((flags & 1u) != 0u);
+        s.has_bsdf_aux = ((flags & 2u) != 0u);
+        s.has_emission_edf = ((flags & 4u) != 0u);
+        s.has_emission_intensity_expr = ((flags & 8u) != 0u);
+        s.emission_intensity_is_const = ((flags & 16u) != 0u);
+        s.has_cutout_expr = ((flags & 32u) != 0u);
+        s.cutout_is_const = ((flags & 64u) != 0u);
+        s.cutout_uv0_only = ((flags & 128u) != 0u);
+        s.thin_walled = (tw != 0u);
+
+        uint32_t nf = 0;
+        if (!r.read_pod(nf) || nf > 65536u) return false;
+        out_slot_fields[si].resize(nf);
+        for (uint32_t fi = 0; fi < nf; ++fi) {
+            auto& fd = out_slot_fields[si][fi];
+            if (!r.read_str(fd.name, 65536u) || !r.read_pod(fd.offset) || !r.read_pod(fd.byte_size)
+                || !r.read_pod(fd.value_kind) || !r.read_pod(fd.atomic_kind) || !r.read_pod(fd.vec_len)) {
+                return false;
+            }
+        }
+    }
+
+    char tail_magic[8] = {};
+    if (!r.read_bytes(tail_magic, 8) || std::memcmp(tail_magic, "UCPTXEND", 8) != 0 || r.pos != r.size) {
+        return false;
+    }
+    return true;
 }
 
 std::string find_self_dir() {
@@ -1467,6 +1970,75 @@ bool MdlSdkContext::distill_material(
     load_rc = impexp->load_module(tx, mdl_mod_name.c_str(), ctx.get());
 #endif
     if (load_rc < 0) {
+        std::string nf = norm_path_str(mdl_source_or_module);
+        fs::path fp = uc_path::utf8_to_fs_path(nf);
+        if (mdl_source_or_module.rfind("::", 0) != 0 && fp.extension() == L".mdl") {
+            auto is_valid_mdl_seg = [](const std::string& seg) -> bool {
+                if (seg.empty()) return false;
+                if (!((seg[0] >= 'A' && seg[0] <= 'Z') || (seg[0] >= 'a' && seg[0] <= 'z') || seg[0] == '_')) {
+                    return false;
+                }
+                for (char c : seg) {
+                    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            fs::path cand_root = fp.parent_path();
+            for (int up = 1; up <= 3; ++up) {
+                fs::path next_root = cand_root.parent_path();
+                if (next_root.empty() || next_root == cand_root) break;
+                cand_root = next_root;
+                // Stop before filesystem drive root / top folder
+                if (!cand_root.has_relative_path() || cand_root.parent_path() == cand_root.root_path()) break;
+                std::error_code rel_ec;
+                fs::path rel = fs::relative(fp, cand_root, rel_ec);
+                if (rel_ec) break;
+                rel.replace_extension();
+                std::string mod = "::";
+                bool valid_segs = true;
+                for (const auto& part : rel) {
+                    const std::string ps = uc_path::fs_path_to_utf8(part.generic_wstring());
+                    if (!is_valid_mdl_seg(ps)) { valid_segs = false; break; }
+                    if (mod.size() > 2) mod += "::";
+                    mod += ps;
+                }
+                if (!valid_segs) break;
+                const std::string root_u8 = norm_path_str(uc_path::fs_path_to_utf8(cand_root.generic_wstring()));
+                mi::base::Handle<mi::neuraylib::IMdl_configuration> mdl_cfg(
+                    nr->get_api_component<mi::neuraylib::IMdl_configuration>());
+                if (mdl_cfg) {
+#ifdef UC_HAS_USD_MDL
+                    mi::base::Handle<mi::neuraylib::IMdl_entity_resolver> ar_er(pxr::UsdMdlGetEntityResolver());
+                    mdl_cfg->set_entity_resolver(nullptr);
+#endif
+                    mdl_cfg->add_mdl_path(root_u8.c_str());
+                    mi::base::Handle<mi::neuraylib::IMdl_execution_context> rctx(fac->create_execution_context());
+                    rctx->set_option("internal_space", "coordinate_world");
+                    mi::Sint32 retry_rc = impexp->load_module(tx, mod.c_str(), rctx.get());
+                    if (retry_rc >= 0) {
+                        load_rc = retry_rc;
+                        mdl_mod_name = mod;
+                        ctx = rctx;
+                        if (std::find(registered_paths_.begin(), registered_paths_.end(), root_u8) == registered_paths_.end()) {
+                            registered_paths_.push_back(root_u8);
+                        }
+#ifdef UC_HAS_USD_MDL
+                        if (ar_er) mdl_cfg->set_entity_resolver(ar_er.get());
+#endif
+                        break;
+                    }
+                    mdl_cfg->remove_mdl_path(root_u8.c_str());
+#ifdef UC_HAS_USD_MDL
+                    if (ar_er) mdl_cfg->set_entity_resolver(ar_er.get());
+#endif
+                }
+            }
+        }
+    }
+
+    if (load_rc < 0) {
         out.error = "load_module(" + mdl_mod_name + ") failed (" + std::to_string(load_rc) + "): " + context_errors_string(ctx.get());
         return false;
     }
@@ -1630,6 +2202,7 @@ bool MdlSdkContext::distill_material(
 
     std::string handle_id = cm_db;
     compiled_db_names_[handle_id] = cm_db;
+    compiled_source_meta_[cm_db] = mdl_source_or_module + "|" + sub_identifier;
     if (!created_aux_db.empty()) {
         compiled_aux_db_names_[handle_id] = std::move(created_aux_db);
     }
@@ -1643,6 +2216,8 @@ bool MdlSdkContext::distill_material(
     // Record referenced external image resources (body + class-compiled argument overrides)
     collect_compiled_material_resource_files(tx, cm_ptr, out.resource_files);
 
+    // Compile-only mode (bake_resolution == 0): used when OpenGL scalars/bakes are restored from disk cache
+    if (bake_resolution > 0u) {
     // Load required modules for the requested distilling target ("transmissive_pbr" fallback "ue4")
     const std::string desired_target = target_model.empty() ? std::string("transmissive_pbr") : target_model;
     auto try_distill = [&](const std::string& tgt) -> mi::neuraylib::ICompiled_material* {
@@ -1760,6 +2335,7 @@ bool MdlSdkContext::distill_material(
         }
         out.emission_tex = !em_tex_a.empty() ? em_tex_a : em_tex_b;
     }
+    }  // End if (bake_resolution > 0u)
     }  // Destroy ALL local Neuray DB/expression/compiled-material handles before committing tx
 
     if (tx->commit() == 0) {
@@ -2001,6 +2577,7 @@ bool MdlSdkContext::compile_mdl_source(
             if (stored_cm) cm_ptr = stored_cm.get();
         }
         compiled_db_names_[cm_db] = cm_db;
+        compiled_source_meta_[cm_db] = "str:" + mdl_mod_name + "|" + material_name;
         if (!created_aux_db.empty()) {
             compiled_aux_db_names_[cm_db] = std::move(created_aux_db);
         }
@@ -2039,6 +2616,8 @@ struct MdlSdkContext::LiveArgBlock {
     mi::base::Handle<mi::neuraylib::ITarget_argument_block> arg_block;
     mi::base::Handle<const mi::neuraylib::ITarget_value_layout> layout;
     std::unordered_map<std::string, mi::Size> param_to_index;
+    std::unordered_map<std::string, ArgFieldDesc> cached_fields;
+    std::vector<uint8_t> cached_bytes;
     uint32_t slot_index = 0;
 };
 
@@ -2047,8 +2626,57 @@ bool MdlSdkContext::has_compiled_handle(const std::string& compiled_handle) cons
     return initialized_ && compiled_db_names_.find(compiled_handle) != compiled_db_names_.end();
 }
 
+bool MdlSdkContext::clone_compiled_handle(
+    const std::string& base_handle,
+    const std::unordered_map<std::string, MdlParamOverride>& overrides,
+    std::string& out_new_handle
+) {
+    std::lock_guard<std::recursive_mutex> lk(ctx_mutex_);
+    out_new_handle.clear();
+    if (!initialized_ || !transaction_ || base_handle.empty()) return false;
+    auto db_it = compiled_db_names_.find(base_handle);
+    if (db_it == compiled_db_names_.end()) return false;
+
+    auto* tx = static_cast<mi::neuraylib::ITransaction*>(transaction_);
+    mi::base::Handle<const mi::neuraylib::ICompiled_material> cm(
+        tx->access<mi::neuraylib::ICompiled_material>(db_it->second.c_str()));
+    if (!cm) return false;
+
+    std::unordered_map<std::string, mi::Size> param_idx;
+    const mi::Size pn = cm->get_parameter_count();
+    for (mi::Size pi = 0; pi < pn; ++pi) {
+        const char* pname = cm->get_parameter_name(pi);
+        if (pname && pname[0]) param_idx[pname] = pi;
+    }
+    for (const auto& kv : overrides) {
+        if (kv.second.kind == MdlParamOverride::K_TEXTURE || kv.second.kind == MdlParamOverride::K_STRING) {
+            return false;
+        }
+        auto pit = param_idx.find(kv.first);
+        if (pit != param_idx.end()) {
+            mi::base::Handle<const mi::neuraylib::IValue> cur_val(cm->get_argument(pit->second));
+            mi::base::Handle<const mi::neuraylib::IType> pt(cur_val ? cur_val->get_type() : nullptr);
+            mi::base::Handle<const mi::neuraylib::IType> apt(pt ? pt->skip_all_type_aliases() : nullptr);
+            if (!apt) return false;
+            const auto pk = apt->get_kind();
+            if (pk == mi::neuraylib::IType::TK_TEXTURE || pk == mi::neuraylib::IType::TK_LIGHT_PROFILE
+                || pk == mi::neuraylib::IType::TK_BSDF_MEASUREMENT || pk == mi::neuraylib::IType::TK_STRING) {
+                return false;
+            }
+        }
+    }
+
+    out_new_handle = "uc_mdl_cm_" + std::to_string(next_id_++);
+    compiled_db_names_[out_new_handle] = db_it->second;
+    if (!overrides.empty()) {
+        cloned_handle_overrides_[out_new_handle] = overrides;
+    }
+    return true;
+}
+
 bool MdlSdkContext::remove_compiled_handle(const std::string& compiled_handle) {
     std::lock_guard<std::recursive_mutex> lk(ctx_mutex_);
+    cloned_handle_overrides_.erase(compiled_handle);
     auto ab_it = live_arg_blocks_.find(compiled_handle);
     if (ab_it != live_arg_blocks_.end()) {
         delete ab_it->second;
@@ -2058,9 +2686,21 @@ bool MdlSdkContext::remove_compiled_handle(const std::string& compiled_handle) {
     if (db_it == compiled_db_names_.end()) {
         return false;
     }
+    const std::string db_name = db_it->second;
+    compiled_db_names_.erase(db_it);
+    bool still_referenced = false;
+    for (const auto& kv : compiled_db_names_) {
+        if (kv.second == db_name) {
+            still_referenced = true;
+            break;
+        }
+    }
     if (transaction_) {
         auto* tx = static_cast<mi::neuraylib::ITransaction*>(transaction_);
-        tx->remove(db_it->second.c_str(), true);
+        if (!still_referenced) {
+            tx->remove(db_name.c_str(), true);
+            compiled_source_meta_.erase(db_name);
+        }
         auto aux_it = compiled_aux_db_names_.find(compiled_handle);
         if (aux_it != compiled_aux_db_names_.end()) {
             for (const auto& aux : aux_it->second) {
@@ -2069,13 +2709,14 @@ bool MdlSdkContext::remove_compiled_handle(const std::string& compiled_handle) {
             compiled_aux_db_names_.erase(aux_it);
         }
     }
-    compiled_db_names_.erase(db_it);
     return true;
 }
 
 void MdlSdkContext::clear_compiled_materials() {
     std::lock_guard<std::recursive_mutex> lk(ctx_mutex_);
     clear_live_arg_blocks();
+    cloned_handle_overrides_.clear();
+    compiled_source_meta_.clear();
     if (transaction_) {
         auto* tx = static_cast<mi::neuraylib::ITransaction*>(transaction_);
         for (const auto& kv : compiled_db_names_) {
@@ -2100,7 +2741,17 @@ bool MdlSdkContext::supports_live_arg_block_params(
     auto it = live_arg_blocks_.find(compiled_handle);
     if (it == live_arg_blocks_.end() || !it->second) return false;
     const LiveArgBlock* ab = it->second;
-    if (!ab->arg_block || !ab->layout) return false;
+    if (!ab->arg_block || !ab->layout) {
+        if (ab->cached_fields.empty() || ab->cached_bytes.empty()) return false;
+        const size_t bsz = ab->cached_bytes.size();
+        for (const auto& pname : param_names) {
+            auto fit = ab->cached_fields.find(pname);
+            if (fit == ab->cached_fields.end()) return false;
+            const auto& fd = fit->second;
+            if (fd.byte_size == 0u || static_cast<size_t>(fd.offset) + fd.byte_size > bsz) return false;
+        }
+        return true;
+    }
 
     auto* tx = static_cast<mi::neuraylib::ITransaction*>(transaction_);
     mi::base::Handle<const mi::neuraylib::ICompiled_material> cm(
@@ -2131,10 +2782,17 @@ std::vector<std::string> MdlSdkContext::get_live_arg_block_param_names(
     std::lock_guard<std::recursive_mutex> lk(ctx_mutex_);
     std::vector<std::string> names;
     auto it = live_arg_blocks_.find(compiled_handle);
-    if (it == live_arg_blocks_.end() || !it->second || !it->second->layout || !it->second->arg_block) {
+    if (it == live_arg_blocks_.end() || !it->second) {
         return names;
     }
     const LiveArgBlock* ab = it->second;
+    if (!ab->layout || !ab->arg_block) {
+        for (const auto& kv : ab->cached_fields) {
+            names.push_back(kv.first);
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    }
     const mi::Size ab_size = ab->arg_block->get_size();
     for (const auto& kv : ab->param_to_index) {
         mi::neuraylib::Target_value_layout_state lstate = ab->layout->get_nested_state(kv.second);
@@ -2174,8 +2832,73 @@ bool MdlSdkContext::update_material_arguments(
     }
     LiveArgBlock* ab = it->second;
     if (!ab->arg_block || !ab->layout || ab->arg_block->get_size() == 0) {
-        out_error = "Empty argument block or missing layout for handle: " + compiled_handle;
-        return false;
+        if (ab->cached_fields.empty() || ab->cached_bytes.empty()) {
+            out_error = "Empty argument block or missing layout for handle: " + compiled_handle;
+            return false;
+        }
+        std::vector<uint8_t> backup = ab->cached_bytes;
+        auto rollback_c = [&]() { ab->cached_bytes = backup; };
+        const size_t bsz = ab->cached_bytes.size();
+        for (const auto& kv : updates) {
+            auto fit = ab->cached_fields.find(kv.first);
+            if (fit == ab->cached_fields.end()) {
+                rollback_c();
+                out_error = "Parameter '" + kv.first + "' not in cached argument block";
+                return false;
+            }
+            const auto& fd = fit->second;
+            const auto& ov = kv.second;
+            if (ov.kind == MdlParamOverride::K_TEXTURE || ov.kind == MdlParamOverride::K_STRING
+                || static_cast<size_t>(fd.offset) + fd.byte_size > bsz) {
+                rollback_c();
+                out_error = "Invalid cached override for '" + kv.first + "'";
+                return false;
+            }
+            uint8_t* dst = ab->cached_bytes.data() + fd.offset;
+            const auto vk = static_cast<mi::neuraylib::IValue::Kind>(fd.value_kind);
+            if (vk == mi::neuraylib::IValue::VK_FLOAT && fd.byte_size >= sizeof(float)) {
+                float fv = ov.f[0];
+                std::memcpy(dst, &fv, sizeof(float));
+            } else if (vk == mi::neuraylib::IValue::VK_DOUBLE && fd.byte_size >= sizeof(double)) {
+                double dv = static_cast<double>(ov.f[0]);
+                std::memcpy(dst, &dv, sizeof(double));
+            } else if (vk == mi::neuraylib::IValue::VK_BOOL && fd.byte_size >= 1u) {
+                bool bv = (ov.kind == MdlParamOverride::K_BOOL) ? ov.b : (ov.kind == MdlParamOverride::K_INT ? (ov.i != 0) : (ov.f[0] != 0.0f));
+                std::memset(dst, 0, fd.byte_size);
+                dst[0] = bv ? 1u : 0u;
+            } else if (vk == mi::neuraylib::IValue::VK_INT && fd.byte_size >= sizeof(int32_t)) {
+                int32_t iv = (ov.kind == MdlParamOverride::K_INT) ? ov.i : (ov.kind == MdlParamOverride::K_BOOL ? (ov.b ? 1 : 0) : static_cast<int32_t>(std::lround(ov.f[0])));
+                std::memcpy(dst, &iv, sizeof(int32_t));
+            } else if (vk == mi::neuraylib::IValue::VK_COLOR && fd.byte_size >= 3u * sizeof(float)) {
+                std::memcpy(dst, ov.f, 3u * sizeof(float));
+            } else if (vk == mi::neuraylib::IValue::VK_VECTOR && fd.vec_len > 0u) {
+                const uint32_t n = std::min<uint32_t>(fd.vec_len, 4u);
+                const auto ak = static_cast<mi::neuraylib::IType::Kind>(fd.atomic_kind);
+                if (ak == mi::neuraylib::IType::TK_INT && fd.byte_size >= static_cast<size_t>(n) * sizeof(int32_t)) {
+                    for (uint32_t k = 0; k < n; ++k) {
+                        int32_t iv = static_cast<int32_t>(std::lround(ov.f[k]));
+                        std::memcpy(dst + static_cast<size_t>(k) * sizeof(int32_t), &iv, sizeof(int32_t));
+                    }
+                } else if (ak == mi::neuraylib::IType::TK_DOUBLE && fd.byte_size >= static_cast<size_t>(n) * sizeof(double)) {
+                    for (uint32_t k = 0; k < n; ++k) {
+                        double dv = static_cast<double>(ov.f[k]);
+                        std::memcpy(dst + static_cast<size_t>(k) * sizeof(double), &dv, sizeof(double));
+                    }
+                } else if (fd.byte_size >= static_cast<size_t>(n) * sizeof(float)) {
+                    std::memcpy(dst, ov.f, static_cast<size_t>(n) * sizeof(float));
+                } else {
+                    rollback_c();
+                    out_error = "Cached vector stride mismatch for '" + kv.first + "'";
+                    return false;
+                }
+            } else {
+                rollback_c();
+                out_error = "Unsupported cached parameter kind for '" + kv.first + "'";
+                return false;
+            }
+        }
+        out_arg_block_bytes = ab->cached_bytes;
+        return true;
     }
 
     auto* fac = static_cast<mi::neuraylib::IMdl_factory*>(mdl_factory_);
@@ -2254,9 +2977,123 @@ bool MdlSdkContext::generate_ptx_for_materials(
         return false;
     }
 
+    std::vector<std::string> unique_handles;
+    unique_handles.reserve(compiled_handles.size());
+    for (const auto& h : compiled_handles) {
+        if (!h.empty() && std::find(unique_handles.begin(), unique_handles.end(), h) == unique_handles.end()) {
+            unique_handles.push_back(h);
+        }
+    }
+    if (unique_handles.empty()) {
+        out.error = "All compiled material handles were empty";
+        return false;
+    }
+
     auto* nr = static_cast<mi::neuraylib::INeuray*>(neuray_);
     auto* fac = static_cast<mi::neuraylib::IMdl_factory*>(mdl_factory_);
     auto* tx = static_cast<mi::neuraylib::ITransaction*>(transaction_);
+
+    // Build deterministic persistent PTX disk cache key before inviting LLVM/PTX backend compile
+    std::ostringstream key_ss;
+    key_ss << "UCPTX001|v1|sdk=" << (nr->get_version() ? nr->get_version() : "unknown")
+           << "|api=" << MI_NEURAYLIB_API_VERSION;
+    const char* be_opts_sig = "sm_75;direct_call;ts=2;tr=16;ro=on;df=none;pdf=on;aux=on";
+    key_ss << "|be=" << be_opts_sig;
+#ifdef UC_HAS_OPTIX
+    int cu_dev = -1;
+    if (cudaGetDevice(&cu_dev) == cudaSuccess && cu_dev >= 0) {
+        int maj = 0, min = 0, drv = 0;
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, cu_dev);
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, cu_dev);
+        cudaDriverGetVersion(&drv);
+        key_ss << "|gpu=" << maj << "." << min << "|drv=" << drv;
+    }
+#endif
+    std::unordered_map<std::string, size_t> early_db_primary;
+    for (size_t idx = 0; idx < unique_handles.size(); ++idx) {
+        const std::string& handle = unique_handles[idx];
+        auto it = compiled_db_names_.find(handle);
+        if (it == compiled_db_names_.end()) {
+            out.error = "Unknown compiled material handle: " + handle;
+            return false;
+        }
+        mi::base::Handle<const mi::neuraylib::ICompiled_material> cm(
+            tx->access<mi::neuraylib::ICompiled_material>(it->second.c_str()));
+        if (!cm) {
+            out.error = "Failed to access compiled material DB object for handle: " + handle;
+            return false;
+        }
+        auto ep_it = early_db_primary.find(it->second);
+        if (ep_it != early_db_primary.end()) {
+            key_ss << "|slot=" << idx << "->p" << ep_it->second;
+        } else {
+            early_db_primary[it->second] = idx;
+            const mi::base::Uuid ch = cm->get_hash();
+            key_ss << "|slot=" << idx << ":" << std::hex << ch.m_id1 << "_" << ch.m_id2 << "_" << ch.m_id3 << "_" << ch.m_id4 << std::dec;
+            auto sm_it = compiled_source_meta_.find(it->second);
+            if (sm_it != compiled_source_meta_.end()) {
+                key_ss << ";src=" << sm_it->second;
+                const auto sep = sm_it->second.find('|');
+                const std::string mfile = (sep == std::string::npos) ? sm_it->second : sm_it->second.substr(0, sep);
+                const auto msig = stat_file_sig(mfile);
+                if (msig.second > 0u) key_ss << "@" << msig.first << ":" << msig.second;
+            }
+            std::vector<std::string> rfiles;
+            collect_compiled_material_resource_files(tx, cm.get(), rfiles);
+            for (const auto& rf : rfiles) {
+                const auto rsig = stat_file_sig(rf);
+                key_ss << ";res=" << rf << "@" << rsig.first << ":" << rsig.second;
+            }
+        }
+        auto cl_it = cloned_handle_overrides_.find(handle);
+        if (cl_it != cloned_handle_overrides_.end()) {
+            std::vector<std::string> okeys;
+            okeys.reserve(cl_it->second.size());
+            for (const auto& okv : cl_it->second) okeys.push_back(okv.first);
+            std::sort(okeys.begin(), okeys.end());
+            for (const auto& ok : okeys) {
+                const auto& ov = cl_it->second.at(ok);
+                key_ss << ";ov=" << ok << ":" << static_cast<int>(ov.kind)
+                       << ":" << ov.f[0] << "," << ov.f[1] << "," << ov.f[2] << "," << ov.f[3]
+                       << "," << ov.i << "," << (ov.b ? 1 : 0);
+            }
+        }
+    }
+
+    const std::string full_ptx_key = key_ss.str();
+    const std::string ptx_hash_hex = hash_to_hex128(full_ptx_key);
+    const fs::path ptx_cache_dir = resolve_mdl_ptx_cache_dir(sdk_bin_dir_);
+    const fs::path ptx_cache_file = ptx_cache_dir.empty() ? fs::path{} : (ptx_cache_dir / (ptx_hash_hex + ".bin"));
+
+    if (!ptx_cache_file.empty()) {
+        std::vector<std::vector<ArgFieldDesc>> cached_slot_fields;
+        if (read_mdl_ptx_cache(ptx_cache_file, full_ptx_key, out, cached_slot_fields)
+            && out.slots.size() == unique_handles.size()) {
+            for (size_t si = 0; si < unique_handles.size(); ++si) {
+                const std::string& h = unique_handles[si];
+                out.slots[si].compiled_handle = h;
+                auto db_it = compiled_db_names_.find(h);
+                if (db_it != compiled_db_names_.end()
+                    && !out.slots[si].initial_arg_block.empty()
+                    && si < cached_slot_fields.size()
+                    && !cached_slot_fields[si].empty()) {
+                    auto* lab = new LiveArgBlock();
+                    lab->compiled_db_name = db_it->second;
+                    lab->slot_index = static_cast<uint32_t>(si);
+                    lab->cached_bytes = out.slots[si].initial_arg_block;
+                    for (const auto& fd : cached_slot_fields[si]) {
+                        lab->cached_fields[fd.name] = fd;
+                    }
+                    live_arg_blocks_[h] = lab;
+                }
+            }
+            out.loaded_from_cache = true;
+            out.ptx_cache_key = ptx_hash_hex;
+            out.ok = true;
+            return true;
+        }
+        out = MdlPtxCompileResult{};
+    }
 
     mi::base::Handle<mi::neuraylib::IMdl_backend_api> be_api(
         nr->get_api_component<mi::neuraylib::IMdl_backend_api>());
@@ -2287,20 +3124,10 @@ bool MdlSdkContext::generate_ptx_for_materials(
         return false;
     }
 
-    std::vector<std::string> unique_handles;
-    unique_handles.reserve(compiled_handles.size());
-    for (const auto& h : compiled_handles) {
-        if (!h.empty() && std::find(unique_handles.begin(), unique_handles.end(), h) == unique_handles.end()) {
-            unique_handles.push_back(h);
-        }
-    }
-    if (unique_handles.empty()) {
-        out.error = "All compiled material handles were empty";
-        return false;
-    }
-
     struct PendingSlot {
         std::string handle;
+        std::string cm_db_name;
+        int64_t shared_primary_idx = -1;
         std::string base_fname;
         std::vector<mi::neuraylib::Target_function_description> descs;
         bool thin_walled = false;
@@ -2314,11 +3141,13 @@ bool MdlSdkContext::generate_ptx_for_materials(
     };
     std::vector<PendingSlot> pending;
     pending.reserve(unique_handles.size());
+    std::unordered_map<std::string, size_t> db_to_primary_idx;
 
     // Persistent backing strings so Target_function_description pointers remain valid during translate_link_unit
     std::vector<std::string> str_pool;
     str_pool.reserve(unique_handles.size() * 4u);
 
+    size_t primary_link_idx = 0;
     for (size_t idx = 0; idx < unique_handles.size(); ++idx) {
         const std::string& handle = unique_handles[idx];
         auto it = compiled_db_names_.find(handle);
@@ -2335,7 +3164,17 @@ bool MdlSdkContext::generate_ptx_for_materials(
 
         PendingSlot ps;
         ps.handle = handle;
-        ps.base_fname = "__direct_callable__uc_mdl_" + std::to_string(idx);
+        ps.cm_db_name = it->second;
+
+        auto prim_it = db_to_primary_idx.find(it->second);
+        if (prim_it != db_to_primary_idx.end()) {
+            ps.shared_primary_idx = static_cast<int64_t>(prim_it->second);
+            pending.push_back(std::move(ps));
+            continue;
+        }
+
+        db_to_primary_idx[it->second] = idx;
+        ps.base_fname = "__direct_callable__uc_mdl_" + std::to_string(primary_link_idx++);
 
         mi::base::Handle<const mi::neuraylib::IExpression> tw_e(cm->lookup_sub_expression("thin_walled"));
         read_constant_bool(cm.get(), tw_e.get(), ps.thin_walled);
@@ -2674,85 +3513,95 @@ bool MdlSdkContext::generate_ptx_for_materials(
         out.bsdf_measurements.push_back(std::move(bmd));
     }
 
+    out.slots.reserve(pending.size());
+    std::vector<std::vector<ArgFieldDesc>> slot_fields(pending.size());
+    std::vector<mi::Size> ab_idx_per_slot(pending.size(), ~mi::Size(0));
+    auto* fac_arg = static_cast<mi::neuraylib::IMdl_factory*>(mdl_factory_);
+    mi::base::Handle<mi::neuraylib::IValue_factory> vf_arg(fac_arg->create_value_factory(tx));
+
     for (size_t si = 0; si < pending.size(); ++si) {
         const auto& ps = pending[si];
         MdlPtxMaterialSlot ms;
-        ms.compiled_handle = ps.handle;
-        ms.base_fname = ps.base_fname;
-        ms.thin_walled = ps.thin_walled;
-        ms.cutout_is_const = ps.cutout_const_ok;
-        ms.cutout_const = ps.cutout_const;
-        ms.emission_intensity_is_const = ps.emit_int_const_ok;
-        ms.emission_intensity_const[0] = ps.emit_int_const[0];
-        ms.emission_intensity_const[1] = ps.emit_int_const[1];
-        ms.emission_intensity_const[2] = ps.emit_int_const[2];
-
-        const auto& d_bsdf = ps.descs[0];
-        if (d_bsdf.return_code == 0 && d_bsdf.function_index != ~mi::Size(0)
-            && d_bsdf.distribution_kind == mi::neuraylib::ITarget_code::DK_BSDF) {
-            ms.has_bsdf = true;
-            ms.bsdf_func_index = static_cast<uint32_t>(d_bsdf.function_index);
-            // DF function order with enable_auxiliary=on: init(+0), sample(+1), evaluate(+2), pdf(+3), auxiliary(+4)
-            const mi::Size aux_idx = d_bsdf.function_index + 4u;
-            if (aux_idx < out.callable_names.size()) {
-                const std::string& aux_name = out.callable_names[aux_idx];
-                const std::string suffix = "_auxiliary";
-                if (aux_name.size() >= suffix.size()
-                    && aux_name.compare(aux_name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                    ms.has_bsdf_aux = true;
-                    ms.bsdf_aux_func_index = static_cast<uint32_t>(aux_idx);
-                }
-            }
-        }
-        const auto& d_edf = ps.descs[1];
-        if (d_edf.return_code == 0 && d_edf.function_index != ~mi::Size(0)
-            && d_edf.distribution_kind == mi::neuraylib::ITarget_code::DK_EDF) {
-            ms.has_emission_edf = true;
-            ms.edf_func_index = static_cast<uint32_t>(d_edf.function_index);
-        }
-        const auto& d_emit = ps.descs[2];
-        if (d_emit.return_code == 0 && d_emit.function_index != ~mi::Size(0)
-            && d_emit.distribution_kind == mi::neuraylib::ITarget_code::DK_NONE) {
-            ms.has_emission_intensity_expr = true;
-            ms.emission_intensity_func_index = static_cast<uint32_t>(d_emit.function_index);
-        }
-        const auto& d_cut = ps.descs[3];
-        if (d_cut.return_code == 0 && d_cut.function_index != ~mi::Size(0)
-            && d_cut.distribution_kind == mi::neuraylib::ITarget_code::DK_NONE) {
-            ms.has_cutout_expr = true;
-            ms.cutout_func_index = static_cast<uint32_t>(d_cut.function_index);
-            ms.cutout_uv0_only = ps.cutout_uv0_only;
-            if (ps.cutout_tex_res) {
-                const mi::Uint32 tidx = tc->get_known_resource_index(tx, ps.cutout_tex_res.get());
-                if (tidx > 0u && tidx < tc->get_texture_count()
-                    && tc->get_texture_shape(tidx) == mi::neuraylib::ITarget_code::Texture_shape_2d) {
-                    ms.cutout_tex_idx = static_cast<int32_t>(tidx);
-                    ms.cutout_tex_chan = ps.cutout_tex_chan;
-                }
-            }
-        }
-
-        // Extract class-compiled ITarget_argument_block + layout for live parameter updates
         mi::Size ab_idx = ~mi::Size(0);
-        for (const auto& d : ps.descs) {
-            if (d.return_code == 0 && d.function_index != ~mi::Size(0)) {
-                const mi::Size cand = tc->get_callable_function_argument_block_index(d.function_index);
-                if (cand != ~mi::Size(0)) {
-                    ab_idx = cand;
-                    break;
+        if (ps.shared_primary_idx >= 0 && static_cast<size_t>(ps.shared_primary_idx) < out.slots.size()) {
+            const size_t pidx = static_cast<size_t>(ps.shared_primary_idx);
+            ms = out.slots[pidx];
+            ms.compiled_handle = ps.handle;
+            ms.initial_arg_block.clear();
+            ab_idx = ab_idx_per_slot[pidx];
+        } else {
+            ms.compiled_handle = ps.handle;
+            ms.base_fname = ps.base_fname;
+            ms.thin_walled = ps.thin_walled;
+            ms.cutout_is_const = ps.cutout_const_ok;
+            ms.cutout_const = ps.cutout_const;
+            ms.emission_intensity_is_const = ps.emit_int_const_ok;
+            ms.emission_intensity_const[0] = ps.emit_int_const[0];
+            ms.emission_intensity_const[1] = ps.emit_int_const[1];
+            ms.emission_intensity_const[2] = ps.emit_int_const[2];
+
+            const auto& d_bsdf = ps.descs[0];
+            if (d_bsdf.return_code == 0 && d_bsdf.function_index != ~mi::Size(0)
+                && d_bsdf.distribution_kind == mi::neuraylib::ITarget_code::DK_BSDF) {
+                ms.has_bsdf = true;
+                ms.bsdf_func_index = static_cast<uint32_t>(d_bsdf.function_index);
+                const mi::Size aux_idx = d_bsdf.function_index + 4u;
+                if (aux_idx < out.callable_names.size()) {
+                    const std::string& aux_name = out.callable_names[aux_idx];
+                    const std::string suffix = "_auxiliary";
+                    if (aux_name.size() >= suffix.size()
+                        && aux_name.compare(aux_name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                        ms.has_bsdf_aux = true;
+                        ms.bsdf_aux_func_index = static_cast<uint32_t>(aux_idx);
+                    }
+                }
+            }
+            const auto& d_edf = ps.descs[1];
+            if (d_edf.return_code == 0 && d_edf.function_index != ~mi::Size(0)
+                && d_edf.distribution_kind == mi::neuraylib::ITarget_code::DK_EDF) {
+                ms.has_emission_edf = true;
+                ms.edf_func_index = static_cast<uint32_t>(d_edf.function_index);
+            }
+            const auto& d_emit = ps.descs[2];
+            if (d_emit.return_code == 0 && d_emit.function_index != ~mi::Size(0)
+                && d_emit.distribution_kind == mi::neuraylib::ITarget_code::DK_NONE) {
+                ms.has_emission_intensity_expr = true;
+                ms.emission_intensity_func_index = static_cast<uint32_t>(d_emit.function_index);
+            }
+            const auto& d_cut = ps.descs[3];
+            if (d_cut.return_code == 0 && d_cut.function_index != ~mi::Size(0)
+                && d_cut.distribution_kind == mi::neuraylib::ITarget_code::DK_NONE) {
+                ms.has_cutout_expr = true;
+                ms.cutout_func_index = static_cast<uint32_t>(d_cut.function_index);
+                ms.cutout_uv0_only = ps.cutout_uv0_only;
+                if (ps.cutout_tex_res) {
+                    const mi::Uint32 tidx = tc->get_known_resource_index(tx, ps.cutout_tex_res.get());
+                    if (tidx > 0u && tidx < tc->get_texture_count()
+                        && tc->get_texture_shape(tidx) == mi::neuraylib::ITarget_code::Texture_shape_2d) {
+                        ms.cutout_tex_idx = static_cast<int32_t>(tidx);
+                        ms.cutout_tex_chan = ps.cutout_tex_chan;
+                    }
+                }
+            }
+
+            for (const auto& d : ps.descs) {
+                if (d.return_code == 0 && d.function_index != ~mi::Size(0)) {
+                    const mi::Size cand = tc->get_callable_function_argument_block_index(d.function_index);
+                    if (cand != ~mi::Size(0)) {
+                        ab_idx = cand;
+                        break;
+                    }
                 }
             }
         }
+        ab_idx_per_slot[si] = ab_idx;
+
         if (ab_idx != ~mi::Size(0) && ab_idx < tc->get_argument_block_count()) {
             mi::base::Handle<const mi::neuraylib::ITarget_argument_block> orig_ab(tc->get_argument_block(ab_idx));
             mi::base::Handle<const mi::neuraylib::ITarget_value_layout> layout(tc->get_argument_block_layout(ab_idx));
             if (orig_ab && layout && orig_ab->get_size() > 0) {
                 mi::base::Handle<mi::neuraylib::ITarget_argument_block> cloned_ab(orig_ab->clone());
                 if (cloned_ab) {
-                    const uint8_t* raw_ptr = reinterpret_cast<const uint8_t*>(cloned_ab->get_data());
-                    const mi::Size raw_sz = cloned_ab->get_size();
-                    ms.initial_arg_block.assign(raw_ptr, raw_ptr + raw_sz);
-
                     auto db_it = compiled_db_names_.find(ps.handle);
                     if (db_it != compiled_db_names_.end()) {
                         mi::base::Handle<const mi::neuraylib::ICompiled_material> cm(
@@ -2766,20 +3615,79 @@ bool MdlSdkContext::generate_ptx_for_materials(
                             lab->slot_index = static_cast<uint32_t>(si);
                             const mi::Size n_elem = layout->get_num_elements();
                             const mi::Size n_par = std::min(cm->get_parameter_count(), n_elem);
+                            const mi::Size ab_sz_chk = cloned_ab->get_size();
                             for (mi::Size pi = 0; pi < n_par; ++pi) {
                                 const char* pname = cm->get_parameter_name(pi);
                                 if (pname && pname[0]) {
                                     lab->param_to_index[pname] = pi;
+                                    mi::neuraylib::Target_value_layout_state ls = layout->get_nested_state(pi);
+                                    mi::neuraylib::IValue::Kind ek = mi::neuraylib::IValue::VK_FLOAT;
+                                    mi::Size asz = 0;
+                                    const mi::Size off = layout->get_layout(ek, asz, ls);
+                                    if (off != ~mi::Size(0) && asz > 0 && off + asz <= ab_sz_chk && is_live_updatable_value_kind(ek)) {
+                                        ArgFieldDesc afd;
+                                        afd.name = pname;
+                                        afd.offset = static_cast<uint32_t>(off);
+                                        afd.byte_size = static_cast<uint32_t>(asz);
+                                        afd.value_kind = static_cast<int32_t>(ek);
+                                        mi::base::Handle<const mi::neuraylib::IValue> cv(cm->get_argument(pi));
+                                        mi::base::Handle<const mi::neuraylib::IType> ct(cv ? cv->get_type() : nullptr);
+                                        mi::base::Handle<const mi::neuraylib::IType> bct(ct ? ct->skip_all_type_aliases() : nullptr);
+                                        if (bct && bct->get_kind() == mi::neuraylib::IType::TK_VECTOR) {
+                                            mi::base::Handle<const mi::neuraylib::IType_vector> vt(bct->get_interface<mi::neuraylib::IType_vector>());
+                                            if (vt) {
+                                                afd.vec_len = static_cast<uint32_t>(vt->get_size());
+                                                mi::base::Handle<const mi::neuraylib::IType_atomic> at(vt->get_element_type());
+                                                if (at) afd.atomic_kind = static_cast<int32_t>(at->get_kind());
+                                            }
+                                        }
+                                        lab->cached_fields[pname] = afd;
+                                        slot_fields[si].push_back(std::move(afd));
+                                    }
+                                }
+                            }
+                            // Apply per-handle scalar overrides onto cloned argument block before copying bytes
+                            auto cl_it = cloned_handle_overrides_.find(ps.handle);
+                            if (cl_it != cloned_handle_overrides_.end() && vf_arg) {
+                                char* ab_data = cloned_ab->get_data();
+                                const mi::Size ab_size = cloned_ab->get_size();
+                                mi::base::Handle<UcTargetResourceCallback> res_cb(
+                                    new UcTargetResourceCallback(tx, tc.get()));
+                                for (const auto& okv : cl_it->second) {
+                                    auto pit = lab->param_to_index.find(okv.first);
+                                    if (pit == lab->param_to_index.end()) continue;
+                                    mi::neuraylib::Target_value_layout_state lstate = layout->get_nested_state(pit->second);
+                                    mi::neuraylib::IValue::Kind ek = mi::neuraylib::IValue::VK_FLOAT;
+                                    mi::Size arg_size = 0;
+                                    const mi::Size off = layout->get_layout(ek, arg_size, lstate);
+                                    if (off == ~mi::Size(0) || arg_size == 0 || off + arg_size > ab_size || !is_live_updatable_value_kind(ek)) {
+                                        continue;
+                                    }
+                                    mi::base::Handle<const mi::neuraylib::IValue> cur_val(cm->get_argument(pit->second));
+                                    mi::base::Handle<const mi::neuraylib::IType> pt(cur_val ? cur_val->get_type() : nullptr);
+                                    mi::base::Handle<mi::neuraylib::IValue> new_val(create_scalar_or_vec_value(vf_arg.get(), pt.get(), okv.second));
+                                    if (new_val) {
+                                        layout->set_value(ab_data, new_val.get(), res_cb.get(), lstate);
+                                    }
                                 }
                             }
                             live_arg_blocks_[ps.handle] = lab;
                         }
                     }
+                    const uint8_t* raw_ptr = reinterpret_cast<const uint8_t*>(cloned_ab->get_data());
+                    const mi::Size raw_sz = cloned_ab->get_size();
+                    ms.initial_arg_block.assign(raw_ptr, raw_ptr + raw_sz);
                 }
             }
         }
 
         out.slots.push_back(std::move(ms));
+    }
+
+    out.loaded_from_cache = false;
+    out.ptx_cache_key = ptx_hash_hex;
+    if (!ptx_cache_file.empty()) {
+        write_mdl_ptx_cache(ptx_cache_file, full_ptx_key, out, slot_fields);
     }
 
     out.ok = true;

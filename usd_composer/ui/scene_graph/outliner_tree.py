@@ -28,6 +28,11 @@ from pxr import Usd, Sdf, UsdGeom, Kind
 from usd_composer.ui.icon_manager import IconManager
 
 
+_LARGE_CHILDREN_THRESHOLD = 1000
+_CHILDREN_PAGE_SIZE = 500
+_SENTINEL_ROLES = frozenset(("__lazy_placeholder__", "__show_more__"))
+
+
 def _paint_act_toggle(
     painter: QPainter,
     rect: QRect,
@@ -317,7 +322,7 @@ class HierarchyLinesTreeWidget(QTreeWidget):
             and isinstance(getattr(self, "_owner_panel", None), SceneGraphTree)
         ):
             item = self.itemAt(event.pos())
-            if item and item.data(0, Qt.UserRole) not in (None, "/", "__lazy_placeholder__"):
+            if item and item.data(0, Qt.UserRole) not in (None, "/", "__lazy_placeholder__", "__show_more__"):
                 idx = self.indexAt(event.pos())
                 if idx.isValid():
                     if not item.isSelected() and not (event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)):
@@ -340,12 +345,12 @@ class HierarchyLinesTreeWidget(QTreeWidget):
                         paths = [
                             it.data(0, Qt.UserRole)
                             for it in selected_items
-                            if it.data(0, Qt.UserRole) and it.data(0, Qt.UserRole) != "/"
+                            if it.data(0, Qt.UserRole) and it.data(0, Qt.UserRole) not in ("/", "__lazy_placeholder__", "__show_more__")
                         ]
                     else:
                         # If started over an unselected item, drag only that item's path (without altering selection)
                         p = item.data(0, Qt.UserRole)
-                        paths = [p] if p and p != "/" else []
+                        paths = [p] if p and p not in ("/", "__lazy_placeholder__", "__show_more__") else []
 
                     if paths:
                         drag = QDrag(self)
@@ -371,7 +376,7 @@ class HierarchyLinesTreeWidget(QTreeWidget):
     def _extract_item_copy_text(it: QTreeWidgetItem) -> str:
         val = it.data(0, Qt.UserRole)
         if isinstance(val, str):
-            return val if (val and val != "/") else ""
+            return val if (val and val not in ("/", "__lazy_placeholder__", "__show_more__")) else ""
         if hasattr(val, "identifier"):
             return str(getattr(val, "realPath", "") or val.identifier)
         c0 = str(it.text(0) or "").strip()
@@ -577,6 +582,7 @@ class SceneGraphTree(QWidget):
         hdr.resizeSection(3, act_col_w)
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.tree.itemSelectionChanged.connect(self._on_item_selection_changed)
+        self.tree.itemClicked.connect(self._on_item_clicked)
         self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.tree.itemExpanded.connect(self._on_item_expanded)
         self.tree.itemCollapsed.connect(self._on_item_collapsed)
@@ -687,7 +693,7 @@ class SceneGraphTree(QWidget):
         if not item:
             return
         prim_path = item.data(0, Qt.UserRole)
-        if not prim_path or prim_path in ("/", "__lazy_placeholder__"):
+        if not prim_path or prim_path in ("/", "__lazy_placeholder__", "__show_more__"):
             return
 
         currently_muted = self._is_path_locally_muted(prim_path)
@@ -698,7 +704,7 @@ class SceneGraphTree(QWidget):
         if item.isSelected() and len(selected_items) > 1:
             for si in selected_items:
                 sp = si.data(0, Qt.UserRole)
-                if sp and sp not in ("/", "__lazy_placeholder__"):
+                if sp and sp not in ("/", "__lazy_placeholder__", "__show_more__"):
                     target_paths.append(sp)
         else:
             target_paths = [prim_path]
@@ -713,7 +719,12 @@ class SceneGraphTree(QWidget):
         self.local_mute_changed.emit(set(self._locally_muted_paths))
 
     def _on_item_clicked(self, item: QTreeWidgetItem, column: int):
-        if column != 3 or not item:
+        if not item:
+            return
+        if item.data(0, Qt.UserRole) == "__show_more__":
+            self._load_next_children_chunk(item)
+            return
+        if column != 3:
             return
         idx = self.tree.indexFromItem(item, 3)
         if idx.isValid():
@@ -1115,8 +1126,179 @@ class SceneGraphTree(QWidget):
         item.setFont(0, pf)
         item.setData(0, Qt.UserRole + 1, orig_color_str)
 
-    def _add_prim_item_hierarchical(self, prim: Usd.Prim, parent_widget, prim_items_map: dict):
-        item = QTreeWidgetItem(parent_widget)
+    def _create_or_update_show_more_item(
+        self,
+        parent_item: QTreeWidgetItem,
+        parent_path_str: str,
+        child_paths: List[str],
+        next_offset: int,
+        existing_item: Optional[QTreeWidgetItem] = None,
+    ) -> QTreeWidgetItem:
+        total = len(child_paths)
+        next_end = min(next_offset + _CHILDREN_PAGE_SIZE, total)
+        batch_cnt = max(0, next_end - next_offset)
+        sm = existing_item if existing_item is not None else QTreeWidgetItem()
+        sm.setSizeHint(0, QSize(0, 18))
+        sm.setText(0, f"Show more ({next_offset + 1}-{next_end} of {total})")
+        sm.setText(1, f"+{batch_cnt}")
+        sm.setText(2, "")
+        sm.setData(0, Qt.UserRole, "__show_more__")
+        sm.setData(0, Qt.UserRole + 1, "#7cc4f0")
+        sm.setData(0, Qt.UserRole + 3, (parent_path_str, child_paths, next_offset))
+        sm.setData(0, Qt.UserRole + 4, False)
+        sm.setForeground(0, QBrush(QColor("#7cc4f0")))
+        sm.setForeground(1, QBrush(QColor("#8b94a3")))
+        sf = sm.font(0)
+        sf.setItalic(True)
+        sm.setFont(0, sf)
+        sm.setFlags(Qt.ItemIsEnabled)
+        sm.setToolTip(
+            0,
+            f"Showing {next_offset} of {total} children. "
+            f"Click or double-click to load next {batch_cnt} items.",
+        )
+        parent_item.addChild(sm)
+        return sm
+
+    @staticmethod
+    def _find_show_more_item(parent_item: Optional[QTreeWidgetItem]) -> Optional[QTreeWidgetItem]:
+        if parent_item is None:
+            return None
+        for idx in range(parent_item.childCount() - 1, -1, -1):
+            ch = parent_item.child(idx)
+            if ch is not None and ch.data(0, Qt.UserRole) == "__show_more__":
+                return ch
+        return None
+
+    def _populate_prim_children_chunked(
+        self,
+        parent_prim: Usd.Prim,
+        parent_item: QTreeWidgetItem,
+        prim_items_map: dict,
+    ):
+        pred = Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)
+        sorted_children = sorted(
+            parent_prim.GetFilteredChildren(pred),
+            key=lambda c: c.GetName().lower(),
+        )
+        total = len(sorted_children)
+        if total > _LARGE_CHILDREN_THRESHOLD:
+            child_paths = [c.GetPath().pathString for c in sorted_children]
+            first_slice = sorted_children[:_CHILDREN_PAGE_SIZE]
+            for child in first_slice:
+                self._add_prim_item_hierarchical(child, parent_item, prim_items_map)
+            self._create_or_update_show_more_item(
+                parent_item,
+                parent_prim.GetPath().pathString,
+                child_paths,
+                _CHILDREN_PAGE_SIZE,
+            )
+        else:
+            for child in sorted_children:
+                self._add_prim_item_hierarchical(child, parent_item, prim_items_map)
+
+    def _load_next_children_chunk(self, show_more_item: Optional[QTreeWidgetItem], load_all: bool = False) -> int:
+        if not show_more_item or not self.stage:
+            return 0
+        if show_more_item.data(0, Qt.UserRole) != "__show_more__":
+            return 0
+        parent_item = show_more_item.parent()
+        if parent_item is None:
+            return 0
+        payload = show_more_item.data(0, Qt.UserRole + 3)
+        if not payload or len(payload) != 3:
+            return 0
+        parent_path_str, child_paths, next_offset = payload
+        total = len(child_paths)
+        end_offset = total if load_all else min(next_offset + _CHILDREN_PAGE_SIZE, total)
+
+        sm_idx = parent_item.indexOfChild(show_more_item)
+        if sm_idx < 0:
+            return 0
+
+        was_updates = self.tree.updatesEnabled()
+        was_blocked = self.tree.signalsBlocked()
+        self.tree.setUpdatesEnabled(False)
+        self.tree.blockSignals(True)
+        added = 0
+        try:
+            parent_item.takeChild(sm_idx)
+            for c_path in child_paths[next_offset:end_offset]:
+                if c_path in self._prim_items_map:
+                    continue
+                c_prim = self.stage.GetPrimAtPath(Sdf.Path(c_path))
+                if c_prim.IsValid():
+                    self._add_prim_item_hierarchical(c_prim, parent_item, self._prim_items_map)
+                    added += 1
+            if end_offset < total:
+                self._create_or_update_show_more_item(
+                    parent_item,
+                    parent_path_str,
+                    child_paths,
+                    end_offset,
+                    existing_item=show_more_item,
+                )
+        finally:
+            self.tree.blockSignals(was_blocked)
+            self.tree.setUpdatesEnabled(was_updates)
+
+        if added and getattr(self, "_had_filter", False):
+            self._apply_filter()
+        return added
+
+    def load_more_children(self, target=None, load_all: bool = False) -> int:
+        """Loads the next chunk of children for a paged parent prim item or '__show_more__' sentinel."""
+        if target is None:
+            for item in self._prim_items_map.values():
+                sm = self._find_show_more_item(item)
+                if sm is not None:
+                    return self._load_next_children_chunk(sm, load_all=load_all)
+            return 0
+        if isinstance(target, str):
+            parent_item = self._prim_items_map.get(target)
+            if parent_item is not None:
+                self._populate_children_if_needed(parent_item)
+                sm = self._find_show_more_item(parent_item)
+                return self._load_next_children_chunk(sm, load_all=load_all)
+            return 0
+        if isinstance(target, QTreeWidgetItem):
+            if target.data(0, Qt.UserRole) == "__show_more__":
+                return self._load_next_children_chunk(target, load_all=load_all)
+            sm = self._find_show_more_item(target)
+            return self._load_next_children_chunk(sm, load_all=load_all)
+        return 0
+
+    def _materialize_paged_child(self, parent_item: QTreeWidgetItem, child_path: str) -> Optional[QTreeWidgetItem]:
+        if not self.stage or not parent_item or child_path in self._prim_items_map:
+            return self._prim_items_map.get(child_path)
+        sm_item = self._find_show_more_item(parent_item)
+        if sm_item is None:
+            return None
+        c_prim = self.stage.GetPrimAtPath(Sdf.Path(child_path))
+        if not c_prim.IsValid():
+            return None
+        sm_idx = parent_item.indexOfChild(sm_item)
+        if sm_idx < 0:
+            return None
+        return self._add_prim_item_hierarchical(
+            c_prim,
+            parent_item,
+            self._prim_items_map,
+            insert_index=sm_idx,
+        )
+
+    def _add_prim_item_hierarchical(
+        self,
+        prim: Usd.Prim,
+        parent_widget,
+        prim_items_map: dict,
+        insert_index: Optional[int] = None,
+    ) -> QTreeWidgetItem:
+        if insert_index is not None and isinstance(parent_widget, QTreeWidgetItem):
+            item = QTreeWidgetItem()
+            parent_widget.insertChild(insert_index, item)
+        else:
+            item = QTreeWidgetItem(parent_widget)
         item.setSizeHint(0, QSize(0, 18))
         self._apply_prim_item_presentation(item, prim)
 
@@ -1129,16 +1311,12 @@ class SceneGraphTree(QWidget):
         if has_children:
             if is_expanded:
                 item.setExpanded(True)
-                sorted_children = sorted(
-                    prim.GetFilteredChildren(pred),
-                    key=lambda c: c.GetName().lower(),
-                )
-                for child in sorted_children:
-                    self._add_prim_item_hierarchical(child, item, prim_items_map)
+                self._populate_prim_children_chunked(prim, item, prim_items_map)
             else:
                 item.setData(0, Qt.UserRole + 2, True)
                 placeholder = QTreeWidgetItem(item)
                 placeholder.setData(0, Qt.UserRole, "__lazy_placeholder__")
+        return item
 
     def _populate_children_if_needed(self, item: QTreeWidgetItem):
         if not item or not item.data(0, Qt.UserRole + 2) or not self.stage:
@@ -1157,13 +1335,10 @@ class SceneGraphTree(QWidget):
             return
         was_blocked = self.tree.signalsBlocked()
         self.tree.blockSignals(True)
-        sorted_children = sorted(
-            prim.GetFilteredChildren(Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)),
-            key=lambda c: c.GetName().lower(),
-        )
-        for child in sorted_children:
-            self._add_prim_item_hierarchical(child, item, self._prim_items_map)
-        self.tree.blockSignals(was_blocked)
+        try:
+            self._populate_prim_children_chunked(prim, item, self._prim_items_map)
+        finally:
+            self.tree.blockSignals(was_blocked)
 
     def _ensure_path_populated(self, prim_path_str: str) -> Optional[QTreeWidgetItem]:
         if not prim_path_str or prim_path_str == "/":
@@ -1172,11 +1347,14 @@ class SceneGraphTree(QWidget):
             return self._prim_items_map[prim_path_str]
         parts = [p for p in prim_path_str.strip("/").split("/") if p]
         curr_path = ""
-        for part in parts[:-1]:
+        for idx, part in enumerate(parts[:-1]):
             curr_path = f"{curr_path}/{part}"
             parent_item = self._prim_items_map.get(curr_path)
             if parent_item is not None:
                 self._populate_children_if_needed(parent_item)
+                next_path = f"{curr_path}/{parts[idx + 1]}"
+                if next_path not in self._prim_items_map:
+                    self._materialize_paged_child(parent_item, next_path)
         return self._prim_items_map.get(prim_path_str)
 
     def select_prim(self, prim_path_str: str):
@@ -1226,7 +1404,11 @@ class SceneGraphTree(QWidget):
     def get_selected_prims(self) -> List[str]:
         """Returns list of all currently selected prim path strings."""
         items = self.tree.selectedItems()
-        return [it.data(0, Qt.UserRole) for it in items if it.data(0, Qt.UserRole) and it.data(0, Qt.UserRole) != "/"]
+        return [
+            it.data(0, Qt.UserRole)
+            for it in items
+            if it.data(0, Qt.UserRole) and it.data(0, Qt.UserRole) not in ("/", "__lazy_placeholder__", "__show_more__")
+        ]
 
     def copy_selection_to_clipboard(self) -> str:
         """Copies selected prim paths to clipboard (space-separated)."""
@@ -1234,7 +1416,11 @@ class SceneGraphTree(QWidget):
 
     def _on_item_selection_changed(self):
         items = self.tree.selectedItems()
-        paths = [it.data(0, Qt.UserRole) for it in items if it.data(0, Qt.UserRole) and it.data(0, Qt.UserRole) != "/"]
+        paths = [
+            it.data(0, Qt.UserRole)
+            for it in items
+            if it.data(0, Qt.UserRole) and it.data(0, Qt.UserRole) not in ("/", "__lazy_placeholder__", "__show_more__")
+        ]
         self.prims_selected.emit(paths)
         if paths:
             curr = self.tree.currentItem()
@@ -1248,8 +1434,91 @@ class SceneGraphTree(QWidget):
 
     def _on_item_double_clicked(self, item: QTreeWidgetItem, column: int):
         prim_path = item.data(0, Qt.UserRole)
-        if prim_path and prim_path != "/":
+        if prim_path == "__show_more__":
+            self._load_next_children_chunk(item)
+            return
+        if prim_path and prim_path not in ("/", "__lazy_placeholder__"):
             self.prim_double_clicked.emit(prim_path)
+
+    def _prim_matches_filter_criteria(
+        self,
+        prim: Usd.Prim,
+        search_query: str,
+        kind_filter: str,
+        type_filter: str,
+    ) -> bool:
+        name_match = (search_query in prim.GetName().lower()) if search_query else True
+        if not name_match:
+            return False
+        kind_str = Usd.ModelAPI(prim).GetKind() or ""
+        if kind_filter != "All" and kind_str.lower() != kind_filter.lower():
+            return False
+        if type_filter == "All Types":
+            return True
+        if type_filter == "Invalid Kind":
+            return self._is_kind_invalid(prim, kind_str)
+        type_str = (prim.GetTypeName() or "").lower()
+        if type_filter == "Light":
+            return "light" in type_str
+        return type_str == type_filter.lower()
+
+    def _materialize_matching_paged_children(
+        self,
+        parent_item: QTreeWidgetItem,
+        show_more_item: QTreeWidgetItem,
+        search_query: str,
+        kind_filter: str,
+        type_filter: str,
+        max_materialize: int = _CHILDREN_PAGE_SIZE,
+    ) -> bool:
+        if not self.stage:
+            return False
+        payload = show_more_item.data(0, Qt.UserRole + 3)
+        if not payload or len(payload) != 3:
+            return False
+        _, child_paths, next_offset = payload
+        sm_idx = parent_item.indexOfChild(show_more_item)
+        if sm_idx < 0:
+            return False
+
+        pred = Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)
+        materialized = 0
+        has_overflow_matches = False
+        was_blocked = self.tree.signalsBlocked()
+        self.tree.blockSignals(True)
+        try:
+            for c_path in child_paths[next_offset:]:
+                if c_path in self._prim_items_map:
+                    continue
+                c_prim = self.stage.GetPrimAtPath(Sdf.Path(c_path))
+                if not c_prim.IsValid():
+                    continue
+                matched = self._prim_matches_filter_criteria(
+                    c_prim, search_query, kind_filter, type_filter
+                )
+                if not matched and search_query:
+                    # Also check one level down (e.g. searching Shader name under /Looks/Mat)
+                    for gc in c_prim.GetFilteredChildren(pred):
+                        if self._prim_matches_filter_criteria(
+                            gc, search_query, kind_filter, type_filter
+                        ):
+                            matched = True
+                            break
+                if matched:
+                    if materialized >= max_materialize:
+                        has_overflow_matches = True
+                        break
+                    self._add_prim_item_hierarchical(
+                        c_prim,
+                        parent_item,
+                        self._prim_items_map,
+                        insert_index=sm_idx + materialized,
+                    )
+                    materialized += 1
+        finally:
+            self.tree.blockSignals(was_blocked)
+        show_more_item.setData(0, Qt.UserRole + 4, has_overflow_matches)
+        return has_overflow_matches
 
     def _apply_filter(self):
         kind_filter = self.kind_filter_combo.currentText().strip()
@@ -1271,10 +1540,20 @@ class SceneGraphTree(QWidget):
             return t_low == type_filter.lower()
 
         def filter_item(item: QTreeWidgetItem) -> bool:
-            if item.data(0, Qt.UserRole) == "__lazy_placeholder__":
+            role = item.data(0, Qt.UserRole)
+            if role == "__lazy_placeholder__":
+                return False
+            if role == "__show_more__":
+                show_sm = (not is_filtering) or bool(item.data(0, Qt.UserRole + 4))
+                item.setHidden(not show_sm)
                 return False
             if is_filtering:
                 self._populate_children_if_needed(item)
+                sm_item = self._find_show_more_item(item)
+                if sm_item is not None:
+                    self._materialize_matching_paged_children(
+                        item, sm_item, search_query, kind_filter, type_filter
+                    )
             name_match = (search_query in item.text(0).lower()) if search_query else True
             kind_match = (kind_filter == "All") or (item.text(2).lstrip("! ").lower() == kind_filter.lower())
             type_match = _matches_type(item)

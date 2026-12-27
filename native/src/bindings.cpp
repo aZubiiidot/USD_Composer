@@ -135,6 +135,7 @@ NB_MODULE(usd_composer_native, m) {
             info["optix_version"] = OPTIX_VERSION;
             info["ser_flags"] = cs.ser_flags();
             info["validation_enabled"] = cs.validation_enabled();
+            info["optix_cache_location"] = cs.cache_location();
             return info;
         }, nb::arg("debug_validation") = false)
         .def("cleanup", &uc_optix::OptixInteropSession::cleanup)
@@ -364,6 +365,7 @@ NB_MODULE(usd_composer_native, m) {
             out["textures"] = texs;
             out["light_profile_count"] = info.light_profile_count;
             out["bsdf_measurement_count"] = info.bsdf_measurement_count;
+            out["ptx_cache_hit"] = info.ptx_cache_hit;
             return out;
         }, nb::arg("compiled_handles"), nb::arg("mdl_tex_runtime_ptx_path") = "")
         .def("set_mdl_texture_single", [](
@@ -899,6 +901,8 @@ NB_MODULE(usd_composer_native, m) {
         }
         nb::dict out;
         out["ok"] = res.ok;
+        out["loaded_from_cache"] = res.loaded_from_cache;
+        out["ptx_cache_key"] = res.ptx_cache_key;
         out["ptx_code"] = res.ptx_code;
         out["ro_segment_name"] = res.ro_segment_name;
         out["ro_data_size"] = res.ro_data.size();
@@ -1027,6 +1031,17 @@ NB_MODULE(usd_composer_native, m) {
     m.def("mdl_has_compiled_handle", [](const std::string& compiled_handle) -> bool {
         return uc_mdl::MdlSdkContext::instance().has_compiled_handle(compiled_handle);
     }, nb::arg("compiled_handle"));
+    m.def("mdl_clone_compiled_handle", [py_dict_to_mdl_overrides](
+        const std::string& base_handle,
+        nb::dict overrides_py
+    ) -> nb::object {
+        auto ovs = py_dict_to_mdl_overrides(overrides_py);
+        std::string new_handle;
+        if (!uc_mdl::MdlSdkContext::instance().clone_compiled_handle(base_handle, ovs, new_handle)) {
+            return nb::none();
+        }
+        return nb::cast(new_handle);
+    }, nb::arg("base_handle"), nb::arg("overrides") = nb::dict());
     m.def("mdl_remove_compiled_handle", [](const std::string& compiled_handle) -> bool {
         return uc_mdl::MdlSdkContext::instance().remove_compiled_handle(compiled_handle);
     }, nb::arg("compiled_handle"));
@@ -1311,6 +1326,40 @@ NB_MODULE(usd_composer_native, m) {
         );
         return uc_gl::gl_batch_draw_translucent(locs, dual_pass, meta.data(), mats.data(), n_draws);
     }, nb::arg("locs"), nb::arg("dual_pass"), nb::arg("meta"), nb::arg("mats"));
+
+    m.def("gl_batch_draw_translucent_instanced", [](
+        std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t> locs_tup,
+        bool dual_pass,
+        uint32_t stream_vbo,
+        nb::ndarray<const uint32_t, nb::shape<-1, 10>, nb::c_contig, nb::device::cpu> meta,
+        nb::ndarray<const float, nb::shape<-1>, nb::c_contig, nb::device::cpu> extents,
+        nb::ndarray<const float, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu> inst_mats
+    ) -> std::tuple<bool, uint32_t> {
+        uc_gl::TranslucentDrawLocs locs{
+            std::get<0>(locs_tup),
+            std::get<1>(locs_tup),
+            std::get<2>(locs_tup),
+            std::get<3>(locs_tup),
+            std::get<4>(locs_tup),
+            std::get<5>(locs_tup),
+            std::get<6>(locs_tup),
+            std::get<7>(locs_tup),
+            std::get<8>(locs_tup),
+        };
+        const uint32_t n_draws = static_cast<uint32_t>(
+            std::min(meta.shape(0), extents.shape(0))
+        );
+        return uc_gl::gl_batch_draw_translucent_instanced(
+            locs,
+            dual_pass,
+            stream_vbo,
+            meta.data(),
+            extents.data(),
+            n_draws,
+            inst_mats.data(),
+            static_cast<uint32_t>(inst_mats.shape(0))
+        );
+    }, nb::arg("locs"), nb::arg("dual_pass"), nb::arg("stream_vbo"), nb::arg("meta"), nb::arg("extents"), nb::arg("inst_mats"));
 
 #ifdef UC_HAS_MATERIALX_SHADERGEN
     m.def("mtlx_shadergen_available", []() -> bool {

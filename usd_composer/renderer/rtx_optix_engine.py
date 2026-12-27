@@ -155,10 +155,21 @@ def estimate_rtx_vram_requirement(
     est_bytes = tri_bytes + tex_bytes + aov_bytes
 
     recommended_rtx_scale_cap = 1.0
+    # High-DPI / >2.5M px or tight free VRAM (<2.5 GB) 8 GB ReSTIR safeguard
+    tight_headroom = (effective_free_b > 0 and (effective_free_b - est_bytes) < 2_500 * 1024 * 1024)
+    tight_live_free = (free_b > 0 and reclaimable_rtx_bytes == 0 and free_b < 2_500 * 1024 * 1024)
+    gpu_is_8gb_class = (total_b <= 0 or total_b <= 9_500 * 1024 * 1024)
+    high_dpi_restir = (restir_on and px_count > 2_500_000 and gpu_is_8gb_class)
+    if restir_on and (high_dpi_restir or ((tight_headroom or tight_live_free) and px_count >= 900_000)):
+        target_cap = 0.75 if (px_count > 3_500_000 or (effective_free_b > 0 and (effective_free_b - est_bytes) < 1_800 * 1024 * 1024)) else 0.80
+        recommended_rtx_scale_cap = float(target_cap)
+        est_bytes = tri_bytes + tex_bytes + int(float(aov_bytes) * (recommended_rtx_scale_cap * recommended_rtx_scale_cap))
     if effective_free_b > 0:
         headroom = int(effective_free_b) - int(est_bytes)
         if est_bytes > int(float(effective_free_b) * 0.85) or headroom < 700 * 1024 * 1024:
             for cand_scale in (0.75, 0.5):
+                if cand_scale > recommended_rtx_scale_cap:
+                    continue
                 scaled_aov = int(float(aov_bytes) * (cand_scale * cand_scale))
                 scaled_est = tri_bytes + tex_bytes + scaled_aov
                 if scaled_est <= int(float(effective_free_b) * 0.78) and (effective_free_b - scaled_est) >= 700 * 1024 * 1024:
@@ -166,8 +177,8 @@ def estimate_rtx_vram_requirement(
                     est_bytes = scaled_est
                     break
             else:
-                recommended_rtx_scale_cap = 0.5
-                est_bytes = tri_bytes + tex_bytes + int(float(aov_bytes) * 0.25)
+                recommended_rtx_scale_cap = min(recommended_rtx_scale_cap, 0.5)
+                est_bytes = tri_bytes + tex_bytes + int(float(aov_bytes) * (recommended_rtx_scale_cap * recommended_rtx_scale_cap))
 
     eff_px = int(round(float(px_count) * (recommended_rtx_scale_cap * recommended_rtx_scale_cap)))
     oidn_est_bytes = (eff_px * 340 + 700 * 1024 * 1024) if d_mode in ("auto", "oidn") else 0
@@ -288,6 +299,7 @@ class OptixPathTracerEngine:
         self.recommended_rtx_scale_cap: float = 1.0
         self.oidn_cuda_safe: bool = True
         self.tex_res_cap: int = 4096
+        self.last_mdl_ptx_cache_hit: bool = False
         self._prev_view_proj: Optional[np.ndarray] = None
         self._prev_eye_pos: Optional[Tuple[float, float, float]] = None
         self._prev_wh: Tuple[int, int] = (0, 0)
@@ -681,6 +693,7 @@ class OptixPathTracerEngine:
             self._mdl_needs_tex_finalize = False
             return False
         info = self._scene_mgr.prepare_mdl_materials(handles)
+        self.last_mdl_ptx_cache_hit = bool(info.get("ptx_cache_hit", False))
         self._mdl_handle_to_slot = {
             h: int(s) for h, s in zip(handles, info.get("slot_per_handle", []))
         }

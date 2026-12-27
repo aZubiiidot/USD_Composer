@@ -171,6 +171,7 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         self.enable_ssss: bool = True
         self.ssss_world_scale: float = 0.04
         self.enable_refraction: bool = True
+        self.translucent_fast_single_pass: bool = True
         self.aa_mode: str = "TAA"  # "Off" | "MSAA + FXAA" | "TAA"
         self._last_shadow_mode: str = "PCSS"
         self._last_ao_mode: str = "XeGTAO"
@@ -3851,8 +3852,9 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         proj_mat_unjittered: Optional[Gf.Matrix4d] = None,
     ) -> bool:
         self._taa_ran_this_frame = False
+        is_draft = (getattr(self, "quality_preset", "High") == "Draft")
         interactive_nav = self._resolve_effective_interactive_nav(visible_batches)
-        _high_frame_t0 = time.perf_counter() if not interactive_nav else 0.0
+        _high_frame_t0 = time.perf_counter() if (not interactive_nav and not is_draft) else 0.0
         prev_fbo = int(GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING))
         if int(viewport_width) > 0 and int(viewport_height) > 0:
             vp_rect = (0, 0, int(viewport_width), int(viewport_height))
@@ -3865,9 +3867,17 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
 
         self._ensure_material_ssbo()
         eff_lights, eff_authored, dome_active, dome_bundle = self._get_lookdev_lights_and_ibl()
-        shadow_has, shadow_vps, shadow_texels, shadow_pcss_params = self._render_shadow_pass(
-            eye_pos, prev_fbo, vp_rect, override_lights=(eff_lights, eff_authored)
-        )
+        if is_draft:
+            shadow_has = [0, 0, 0, 0]
+            shadow_vps = [np.eye(4, dtype=np.float32) for _ in range(4)]
+            shadow_texel_world = [0.005, 0.005, 0.005, 0.005]
+            shadow_pcss_params = [(0.1, 50.0, 0.01, 1.0) for _ in range(4)]
+            shadow_texels = shadow_texel_world
+            self._shadow_slot_light_indices = [-1, -1, -1, -1]
+        else:
+            shadow_has, shadow_vps, shadow_texels, shadow_pcss_params = self._render_shadow_pass(
+                eye_pos, prev_fbo, vp_rect, override_lights=(eff_lights, eff_authored)
+            )
         shadow_slots = getattr(self, "_shadow_slot_light_indices", [-1, -1, -1, -1])
         shadow_slot_by_light_idx = {
             int(li): si for si, li in enumerate(shadow_slots) if li is not None and int(li) >= 0
@@ -4390,15 +4400,15 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         # 3. Optional XeGTAO Compute / Deferred SSAO & Hi-Z Depth Pyramid
         gtao_active = False
         ao_mode_now = str(getattr(self, "ao_mode", "XeGTAO"))
-        if bool(getattr(self, "enable_ao", False)) and ao_mode_now != "Off":
+        if (not is_draft) and bool(getattr(self, "enable_ao", False)) and ao_mode_now != "Off":
             if ao_mode_now == "SSAO":
                 gtao_active = self._run_deferred_ssao_pass(vp_w, vp_h, proj_m4, inv_proj)
             else:
                 gtao_active = self._run_xegtao_pass(vp_w, vp_h, proj_m4, inv_proj)
 
-        want_ssr = bool(getattr(self, "enable_ssr", True)) and bool(self.enable_specular) and l_mode_int == 0 and eff_authored and (not interactive_nav)
-        want_ssgi = bool(getattr(self, "enable_ssgi", True)) and bool(self.enable_diffuse) and l_mode_int == 0 and eff_authored and (not interactive_nav)
-        want_refract_hiz = bool(getattr(self, "enable_refraction", True)) and bool(translucent_batches) and (not interactive_nav)
+        want_ssr = (not is_draft) and bool(getattr(self, "enable_ssr", True)) and bool(self.enable_specular) and l_mode_int == 0 and eff_authored and (not interactive_nav)
+        want_ssgi = (not is_draft) and bool(getattr(self, "enable_ssgi", True)) and bool(self.enable_diffuse) and l_mode_int == 0 and eff_authored and (not interactive_nav)
+        want_refract_hiz = (not is_draft) and bool(getattr(self, "enable_refraction", True)) and bool(translucent_batches) and (not interactive_nav)
         gl3_ok = self._ensure_gl3_buffers(vp_w, vp_h, bool(getattr(self, "ssgi_half_res", True)))
         hiz_ok = False
         if gl3_ok and (want_ssr or want_ssgi or want_refract_hiz):
@@ -4407,11 +4417,11 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         # 4. Clustered Lighting Compute Pass (Split Diffuse/Spec HDR + LTC + PCSS + SSR/SSGI)
         brdf_lut = TextureManager.get_brdf_lut(128)
         pre_cube = int(dome_bundle.get("prefilter_cubemap", 0)) if dome_bundle else 0
-        use_ltc = bool(getattr(self, "enable_ltc_lights", True)) and (not interactive_nav)
+        use_ltc = (not is_draft) and bool(getattr(self, "enable_ltc_lights", True)) and (not interactive_nav)
         ltc1_tid, ltc2_tid = LTCTextureManager.get_ltc_textures() if use_ltc else (0, 0)
         sh_mode_str = str(getattr(self, "shadow_mode", "PCSS"))
-        sh_mode_int = (2 if sh_mode_str == "PCSS" else (1 if sh_mode_str == "PCF" else 0)) if self.enable_shadows else 0
-        eff_shadow_on = bool(self.enable_shadows and sh_mode_int > 0)
+        sh_mode_int = (2 if sh_mode_str == "PCSS" else (1 if sh_mode_str == "PCF" else 0)) if (self.enable_shadows and not is_draft) else 0
+        eff_shadow_on = bool(self.enable_shadows and not is_draft and sh_mode_int > 0)
         lc = self.clustered_lighting_cs
         tile_offsets = [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)]
 
@@ -4567,28 +4577,49 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         _dispatch_clustered_lighting(ssr_ok, ssgi_ok)
 
         # 4b. Jimenez Separable SSS strictly on demodulated diffuse irradiance (leaves tex_spec_emissive untouched!)
-        if bool(getattr(self, "enable_ssss", True)) and bool(self.enable_diffuse) and l_mode_int != 2 and gl3_ok:
+        if (not is_draft) and bool(getattr(self, "enable_ssss", True)) and bool(self.enable_diffuse) and l_mode_int != 2 and gl3_ok:
             if any(float(getattr(b, "subsurface", 0.0)) > 0.005 for _, (b, _) in zip(visible_indices_list, visible_batches)):
                 self._run_ssss_pass(vp_w, vp_h, proj_m4, inv_proj)
 
         # 4c. Composite Split Diffuse/Spec HDR -> _hdr_scene_fbo
         self._composite_opaque_to_hdr_scene(vp_w, vp_h)
 
+        def _is_thin_sheet_translucent(b: RenderPrimBatch) -> bool:
+            if bool(getattr(b, "thin_walled", False)):
+                return True
+            if not bool(getattr(self, "translucent_fast_single_pass", True)):
+                return False
+            wmin = getattr(b, "world_bbox_min", None)
+            wmax = getattr(b, "world_bbox_max", None)
+            if wmin is not None and wmax is not None:
+                ext = np.asarray(wmax, dtype=np.float32) - np.asarray(wmin, dtype=np.float32)
+            else:
+                return False
+            e_min = float(np.min(np.abs(ext)))
+            e_max = float(np.max(np.abs(ext)))
+            return e_max >= 0.25 and e_min <= 0.08 and e_min < e_max * 0.08
+
         # 5. Forward Translucent / Glass Pass (Refraction Mip Snapshot + Backface Thickness + Snell IOR)
         if translucent_batches and self.hdr_translucent_shader.is_valid:
             tsh = self.hdr_translucent_shader
             ex, ey, ez = float(eye_pos[0]), float(eye_pos[1]), float(eye_pos[2])
             is_ortho = 1 if abs(float(proj_m4[2, 3])) < 1e-5 else 0
-            use_refract = bool(getattr(self, "enable_refraction", True)) and gl3_ok and (not interactive_nav)
+            use_refract = (not is_draft) and bool(getattr(self, "enable_refraction", True)) and gl3_ok and (not interactive_nav)
             solid_refract_batches = [
                 item for item in translucent_batches
                 if float(getattr(item[1], "transmission", 0.0)) > 0.01
                 and float(getattr(item[1], "metallic", 0.0)) < 0.99
-                and not bool(getattr(item[1], "thin_walled", False))
+                and not _is_thin_sheet_translucent(item[1])
             ] if use_refract else []
 
             if use_refract:
                 self._snapshot_hdr_mipmap(vp_w, vp_h, self._refract_fbo, self._scene_refract_tex)
+
+            use_cpp_tr_pref = bool(
+                getattr(self, "use_cpp_gl_batch_draw", True)
+                and _NATIVE is not None
+                and hasattr(_NATIVE, "gl_batch_draw_translucent")
+            )
 
             has_back_depth = False
             if use_refract and solid_refract_batches and self.refract_backdepth_shader.is_valid and getattr(self, "_refract_backdepth_fbo", 0):
@@ -4604,6 +4635,12 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
                 GL.glUseProgram(bsh.program)
                 GL.glUniformMatrix4fv(bsh.loc_view, 1, GL.GL_FALSE, view_arr)
                 GL.glUniformMatrix4fv(bsh.loc_proj, 1, GL.GL_FALSE, proj_arr)
+                bd_static_meta = []
+                bd_static_mats = []
+                bd_inst_meta = []
+                bd_inst_ext = []
+                bd_inst_mats_l = []
+                bd_inst_off = 0
                 for _, batch, _, _ in solid_refract_batches:
                     gpu_buf = self._ensure_batch_gpu_buffers(batch)
                     if gpu_buf is None:
@@ -4611,17 +4648,52 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
                     vao = gpu_buf.vao_flat if is_flat else gpu_buf.vao_smooth
                     if not vao:
                         continue
-                    GL.glBindVertexArray(vao)
-                    if getattr(batch, "instance_matrices", None) is not None and len(batch.instance_matrices) > 0:
-                        GL.glUniform1i(bsh.loc_use_instancing, 1)
-                        self._bind_instance_vbo(batch.instance_matrices)
-                        GL.glDrawArraysInstanced(GL.GL_TRIANGLES, 0, gpu_buf.vertex_count, len(batch.instance_matrices))
-                        self._unbind_instance_attribs()
+                    im = getattr(batch, "instance_matrices", None)
+                    if im is not None and len(im) > 0:
+                        if use_cpp_tr_pref and hasattr(_NATIVE, "gl_batch_draw_translucent_instanced"):
+                            arr_m = np.ascontiguousarray(im, dtype=np.float32).reshape(-1, 16)
+                            bd_inst_meta.append((vao, 0, int(gpu_buf.vertex_count), 0, 0, 0, 0, 3, bd_inst_off, int(arr_m.shape[0])))
+                            bd_inst_ext.append(1.0)
+                            bd_inst_mats_l.append(arr_m)
+                            bd_inst_off += int(arr_m.shape[0])
+                        else:
+                            GL.glBindVertexArray(vao)
+                            GL.glUniform1i(bsh.loc_use_instancing, 1)
+                            self._bind_instance_vbo(im)
+                            GL.glDrawArraysInstanced(GL.GL_TRIANGLES, 0, gpu_buf.vertex_count, len(im))
+                            self._unbind_instance_attribs()
                     else:
-                        GL.glUniform1i(bsh.loc_use_instancing, 0)
-                        m_f32 = batch._model_f32 if batch._model_f32 is not None else batch.transform_matrix.astype(np.float32).ravel()
-                        GL.glUniformMatrix4fv(bsh.loc_model, 1, GL.GL_FALSE, m_f32)
-                        GL.glDrawArrays(GL.GL_TRIANGLES, 0, gpu_buf.vertex_count)
+                        if use_cpp_tr_pref:
+                            m_f32 = batch._model_f32 if batch._model_f32 is not None else batch.transform_matrix.astype(np.float32).ravel()
+                            row_m = np.empty((26,), dtype=np.float32)
+                            row_m[:16] = m_f32
+                            row_m[16:25] = 0.0
+                            row_m[25] = 1.0
+                            bd_static_meta.append((vao, 0, int(gpu_buf.vertex_count), 0, 0, 0, 0, 3))
+                            bd_static_mats.append(row_m)
+                        else:
+                            GL.glBindVertexArray(vao)
+                            GL.glUniform1i(bsh.loc_use_instancing, 0)
+                            m_f32 = batch._model_f32 if batch._model_f32 is not None else batch.transform_matrix.astype(np.float32).ravel()
+                            GL.glUniformMatrix4fv(bsh.loc_model, 1, GL.GL_FALSE, m_f32)
+                            GL.glDrawArrays(GL.GL_TRIANGLES, 0, gpu_buf.vertex_count)
+                if bd_static_meta:
+                    locs_bd = (-1, -1, -1, -1, int(bsh.loc_use_instancing), int(bsh.loc_model), -1, -1, -1)
+                    _NATIVE.gl_batch_draw_translucent(
+                        locs_bd, False,
+                        np.asarray(bd_static_meta, dtype=np.uint32),
+                        np.ascontiguousarray(bd_static_mats, dtype=np.float32),
+                    )
+                if bd_inst_meta:
+                    if not self._instance_vbo:
+                        self._instance_vbo = int(GL.glGenBuffers(1))
+                    locs_bdi = (-1, -1, -1, -1, int(bsh.loc_use_instancing), -1, -1, -1, -1)
+                    _NATIVE.gl_batch_draw_translucent_instanced(
+                        locs_bdi, False, int(self._instance_vbo),
+                        np.asarray(bd_inst_meta, dtype=np.uint32),
+                        np.asarray(bd_inst_ext, dtype=np.float32),
+                        np.ascontiguousarray(np.concatenate(bd_inst_mats_l, axis=0), dtype=np.float32),
+                    )
                 GL.glClearDepth(1.0)
                 GL.glDepthFunc(GL.GL_LEQUAL)
                 GL.glBindVertexArray(0)
@@ -4699,19 +4771,23 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             norm_arrays = getattr(self._material_ssbo, "bucket_norm_arrays", ())
             scalar_arrays = getattr(self._material_ssbo, "bucket_scalar_arrays", ())
             used_cpp_tr = False
-            if (
-                bool(getattr(self, "use_cpp_gl_batch_draw", True))
-                and _NATIVE is not None
-                and hasattr(_NATIVE, "gl_batch_draw_translucent")
-                and all(
-                    getattr(b, "instance_matrices", None) is None or len(b.instance_matrices) == 0
-                    for _, b, _, _ in translucent_sorted
+            if use_cpp_tr_pref:
+                locs_t = (
+                    int(tsh.loc_has_tex_array),
+                    int(getattr(tsh, "loc_has_norm_array", -1)),
+                    int(getattr(tsh, "loc_has_scalar_array", -1)),
+                    int(tsh.loc_material_id),
+                    int(tsh.loc_use_instancing),
+                    int(tsh.loc_model),
+                    int(tsh.loc_norm_mat),
+                    int(tsh.loc_is_backface),
+                    int(getattr(tsh, "loc_batch_extent", -1)),
                 )
-            ):
-                n_tr = len(translucent_sorted)
-                tr_meta = np.empty((n_tr, 8), dtype=np.uint32)
-                tr_mats = np.empty((n_tr, 26), dtype=np.float32)
-                tr_cnt = 0
+                dual_tr = (not interactive_nav) and (not is_draft)
+                has_inst_tr_fn = hasattr(_NATIVE, "gl_batch_draw_translucent_instanced")
+
+                # Split sorted batches into contiguous painter-ordered (is_instanced, items) spans
+                runs: List[Tuple[bool, List[Tuple[Any, int, int, int, int, int, int, int, int, float]]]] = []
                 for _, batch, mid, bid in translucent_sorted:
                     gpu_buf = self._ensure_batch_gpu_buffers(batch)
                     if gpu_buf is None:
@@ -4719,49 +4795,71 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
                     vao = gpu_buf.vao_flat if is_flat else gpu_buf.vao_smooth
                     if not vao:
                         continue
+                    im = getattr(batch, "instance_matrices", None)
+                    is_inst_item = bool(im is not None and len(im) > 0)
+                    if is_inst_item and not has_inst_tr_fn:
+                        runs = []
+                        break
                     tex_arr_id = int(tex_arrays[bid]) if (bid < len(tex_arrays) and self.show_textures) else 0
                     norm_arr_id = int(norm_arrays[bid]) if (bid < len(norm_arrays) and self.show_textures) else 0
                     scalar_arr_id = int(scalar_arrays[bid]) if (bid < len(scalar_arrays) and self.show_textures) else 0
                     is_dbl = 1 if (bool(getattr(batch, "double_sided", False)) or bool(getattr(batch, "thin_walled", False))) else 0
+                    thin_flag = 2 if _is_thin_sheet_translucent(batch) else 0
+                    flags = is_dbl | thin_flag
+                    is_cw = 1 if bool(getattr(batch, "is_cw", False)) else 0
                     b_ext = float(np.max(np.maximum(batch.world_bbox_max - batch.world_bbox_min, 0.05))) * 1.1
-                    tr_meta[tr_cnt, 0] = int(vao)
-                    tr_meta[tr_cnt, 1] = int(mid)
-                    tr_meta[tr_cnt, 2] = int(gpu_buf.vertex_count)
-                    tr_meta[tr_cnt, 3] = 1 if bool(getattr(batch, "is_cw", False)) else 0
-                    tr_meta[tr_cnt, 4] = tex_arr_id
-                    tr_meta[tr_cnt, 5] = norm_arr_id
-                    tr_meta[tr_cnt, 6] = scalar_arr_id
-                    tr_meta[tr_cnt, 7] = is_dbl
-                    m_f32 = batch._model_f32 if batch._model_f32 is not None else batch.transform_matrix.astype(np.float32).ravel()
-                    n_f32 = batch._norm_f32 if batch._norm_f32 is not None else (
-                        batch.normal_matrix.ravel() if batch.normal_matrix is not None else compute_normal_matrix(batch.transform_matrix).ravel()
-                    )
-                    tr_mats[tr_cnt, :16] = m_f32
-                    tr_mats[tr_cnt, 16:25] = n_f32
-                    tr_mats[tr_cnt, 25] = b_ext
-                    tr_cnt += 1
-                if tr_cnt > 0:
-                    locs_t = (
-                        int(tsh.loc_has_tex_array),
-                        int(getattr(tsh, "loc_has_norm_array", -1)),
-                        int(getattr(tsh, "loc_has_scalar_array", -1)),
-                        int(tsh.loc_material_id),
-                        int(tsh.loc_use_instancing),
-                        int(tsh.loc_model),
-                        int(tsh.loc_norm_mat),
-                        int(tsh.loc_is_backface),
-                        int(getattr(tsh, "loc_batch_extent", -1)),
-                    )
+                    rec = (batch, vao, int(mid), int(gpu_buf.vertex_count), is_cw, tex_arr_id, norm_arr_id, scalar_arr_id, flags, b_ext)
+                    if not runs or runs[-1][0] != is_inst_item:
+                        runs.append((is_inst_item, [rec]))
+                    else:
+                        runs[-1][1].append(rec)
+
+                if runs or not translucent_sorted:
+                    all_runs_ok = True
                     GL.glEnable(GL.GL_CULL_FACE)
-                    ok_tr, _ = _NATIVE.gl_batch_draw_translucent(
-                        locs_t, (not interactive_nav), tr_meta[:tr_cnt], tr_mats[:tr_cnt]
-                    )
-                    if ok_tr:
-                        GL.glFrontFace(GL.GL_CCW)
-                        GL.glDisable(GL.GL_CULL_FACE)
-                        used_cpp_tr = True
-                else:
-                    used_cpp_tr = True
+                    for is_inst_run, items in runs:
+                        if not is_inst_run:
+                            n_r = len(items)
+                            tr_meta = np.empty((n_r, 8), dtype=np.uint32)
+                            tr_mats = np.empty((n_r, 26), dtype=np.float32)
+                            for ri, (batch, vao, mid, vc, is_cw, tex_arr_id, norm_arr_id, scalar_arr_id, flags, b_ext) in enumerate(items):
+                                tr_meta[ri, :] = (vao, mid, vc, is_cw, tex_arr_id, norm_arr_id, scalar_arr_id, flags)
+                                m_f32 = batch._model_f32 if batch._model_f32 is not None else batch.transform_matrix.astype(np.float32).ravel()
+                                n_f32 = batch._norm_f32 if batch._norm_f32 is not None else (
+                                    batch.normal_matrix.ravel() if batch.normal_matrix is not None else compute_normal_matrix(batch.transform_matrix).ravel()
+                                )
+                                tr_mats[ri, :16] = m_f32
+                                tr_mats[ri, 16:25] = n_f32
+                                tr_mats[ri, 25] = b_ext
+                            ok_tr, _ = _NATIVE.gl_batch_draw_translucent(locs_t, dual_tr, tr_meta, tr_mats)
+                            if not ok_tr:
+                                all_runs_ok = False
+                                break
+                        else:
+                            n_r = len(items)
+                            tr_imeta = np.empty((n_r, 10), dtype=np.uint32)
+                            tr_iext = np.empty((n_r,), dtype=np.float32)
+                            mats_chunks: List[np.ndarray] = []
+                            inst_off = 0
+                            for ri, (batch, vao, mid, vc, is_cw, tex_arr_id, norm_arr_id, scalar_arr_id, flags, b_ext) in enumerate(items):
+                                arr_m = np.ascontiguousarray(batch.instance_matrices, dtype=np.float32).reshape(-1, 16)
+                                cnt_i = int(arr_m.shape[0])
+                                tr_imeta[ri, :] = (vao, mid, vc, is_cw, tex_arr_id, norm_arr_id, scalar_arr_id, flags, inst_off, cnt_i)
+                                tr_iext[ri] = b_ext
+                                mats_chunks.append(arr_m)
+                                inst_off += cnt_i
+                            if not self._instance_vbo:
+                                self._instance_vbo = int(GL.glGenBuffers(1))
+                            packed_mats = np.ascontiguousarray(np.concatenate(mats_chunks, axis=0), dtype=np.float32)
+                            ok_tr, _ = _NATIVE.gl_batch_draw_translucent_instanced(
+                                locs_t, dual_tr, int(self._instance_vbo), tr_imeta, tr_iext, packed_mats
+                            )
+                            if not ok_tr:
+                                all_runs_ok = False
+                                break
+                    GL.glFrontFace(GL.GL_CCW)
+                    GL.glDisable(GL.GL_CULL_FACE)
+                    used_cpp_tr = all_runs_ok
 
             if not used_cpp_tr:
                 for idx, batch, mid, bid in translucent_sorted:
@@ -4837,7 +4935,7 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
 
         # Snapshot completed HDR frame into _prev_hdr_tex + mipmaps for next frame's SSR/SSGI
         if gl3_ok:
-            if interactive_nav:
+            if interactive_nav or is_draft:
                 self._prev_hdr_valid = False
                 self._ssgi_hist_valid = False
                 self._ssgi_frame_idx = 0
@@ -4849,7 +4947,7 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
 
         # 5b. Karis-Tonemapped TAA Resolve on linear HDR before Bloom + OCIO
         hdr_disp_tex = self._tex_hdr_scene
-        if bool(getattr(self, "enable_aa", True)) and str(getattr(self, "aa_mode", "TAA")) == "TAA":
+        if (not is_draft) and bool(getattr(self, "enable_aa", True)) and str(getattr(self, "aa_mode", "TAA")) == "TAA":
             hdr_disp_tex = self._run_taa_pass(vp_w, vp_h)
             self._taa_ran_this_frame = True
 
@@ -5021,10 +5119,9 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             "visible_indices_list": visible_indices_list,
         }
 
-        # Lookdev Deferred + Clustered Compute + Bloom + OCIO pipeline (default unless Draft preset)
+        # Lookdev Deferred + Clustered Compute + Bloom + OCIO pipeline (also powers fast MDI Draft)
         used_deferred = False
-        is_draft = (getattr(self, "quality_preset", "High") == "Draft")
-        if is_shaded and not is_draft:
+        if is_shaded:
             self._deferred_shaders_init()
             if (
                 self.gbuf_opaque_shader.is_valid

@@ -885,6 +885,92 @@ class MaterialCompiler:
         return True
 
     @classmethod
+    def _mdl_shader_content_key(
+        cls,
+        shader: UsdShade.Shader,
+        tc: Usd.TimeCode,
+        base_color: Tuple[float, float, float],
+        tc_key: Any,
+    ) -> Optional[Tuple[Any, ...]]:
+        """Builds a fast secondary cache key from MDL source asset + subidentifier + authored inputs."""
+        try:
+            prim = shader.GetPrim()
+            src_attr = prim.GetAttribute("info:mdl:sourceAsset") or prim.GetAttribute("info:sourceAsset")
+            src_asset = shader.GetSourceAsset("mdl")
+            sub_id = str(shader.GetSourceAssetSubIdentifier("mdl") or "")
+            raw_asset = ""
+            resolved_mdl = ""
+            if src_asset:
+                raw_asset = str(src_asset.path or "")
+                resolved_mdl = str(src_asset.resolvedPath or "")
+            elif src_attr and src_attr.HasValue():
+                av = src_attr.Get(tc)
+                if isinstance(av, Sdf.AssetPath):
+                    raw_asset = str(av.path or "")
+                    resolved_mdl = str(av.resolvedPath or "")
+                elif av:
+                    raw_asset = str(av)
+            mdl_layer_dir = ""
+            if not resolved_mdl and raw_asset and src_attr:
+                for spec in src_attr.GetPropertyStack(tc):
+                    if spec and spec.layer and spec.layer.realPath:
+                        mdl_layer_dir = os.path.dirname(spec.layer.realPath)
+                        break
+            mdl_st = (0, 0)
+            if resolved_mdl and os.path.isfile(resolved_mdl):
+                try:
+                    st = os.stat(resolved_mdl)
+                    mdl_st = (int(st.st_mtime_ns), int(st.st_size))
+                except OSError:
+                    pass
+
+            in_items: List[Tuple[str, Any]] = []
+            for inp in shader.GetInputs():
+                if inp.HasConnectedSource():
+                    return None
+                attr = inp.GetAttr()
+                if not attr or not attr.HasAuthoredValue():
+                    continue
+                val = inp.Get(tc)
+                if val is None:
+                    continue
+                bname = inp.GetBaseName()
+                cs = str(attr.GetColorSpace() or "") if attr.HasColorSpace() else ""
+                if isinstance(val, Sdf.AssetPath):
+                    rp = str(val.resolvedPath or "")
+                    rawp = str(val.path or "")
+                    ldir = ""
+                    if not rp and rawp:
+                        for spec in attr.GetPropertyStack(tc):
+                            if spec and spec.layer and spec.layer.realPath:
+                                ldir = os.path.dirname(spec.layer.realPath)
+                                break
+                    in_items.append((bname, ("asset", rp or rawp, ldir, cs)))
+                elif hasattr(val, "__len__") and not isinstance(val, str):
+                    in_items.append((bname, ("vec", tuple(float(x) for x in val))))
+                elif isinstance(val, bool):
+                    in_items.append((bname, ("bool", bool(val))))
+                elif isinstance(val, int):
+                    in_items.append((bname, ("int", int(val))))
+                elif isinstance(val, float):
+                    in_items.append((bname, ("float", float(val))))
+                else:
+                    in_items.append((bname, ("other", str(val))))
+            in_items.sort(key=lambda kv: kv[0])
+            return (
+                "mdl_content",
+                resolved_mdl or raw_asset,
+                mdl_layer_dir,
+                mdl_st,
+                sub_id,
+                tuple(in_items),
+                base_color,
+                tc_key,
+            )
+        except Exception:
+            return None
+
+    @classmethod
     def compile_prim(
         cls,
         resolver: Any,
@@ -969,11 +1055,50 @@ class MaterialCompiler:
                 surf_out = mtlx_out
             elif mdl_out and mdl_out.GetConnectedSources() and mdl_out.GetConnectedSources()[0]:
                 mdl_sh = UsdShade.Shader(mdl_out.GetConnectedSources()[0][0].source.GetPrim())
+                content_key = cls._mdl_shader_content_key(mdl_sh, tc, ir.base_color, tc_key)
+                if ir_cache is not None and content_key is not None:
+                    cached_c = ir_cache.get(content_key)
+                    if isinstance(cached_c, CompiledMaterialIR):
+                        # Validate live native handle hasn't been invalidated (e.g. mdl_clear_compiled_materials)
+                        h_chk = str(cached_c.mdl_compiled_handle or "")
+                        h_ok = True
+                        if h_chk:
+                            try:
+                                from usd_composer.renderer import usd_composer_native as _NATIVE_CHK
+                                h_ok = bool(_NATIVE_CHK.mdl_has_compiled_handle(h_chk))
+                            except Exception:
+                                h_ok = True
+                        if h_ok:
+                            cloned = replace(
+                                cached_c,
+                                usd_material_path=mat_path_str,
+                                mdl_shader_path=mdl_sh.GetPath().pathString if mdl_sh else None,
+                                mdl_live_params=dict(cached_c.mdl_live_params),
+                                mdl_compiled_initial_params=dict(cached_c.mdl_compiled_initial_params),
+                                mtlx_param_map=dict(cached_c.mtlx_param_map),
+                                mtlx_texture_paths=dict(cached_c.mtlx_texture_paths),
+                                udim_tiles={k: dict(v) for k, v in cached_c.udim_tiles.items()},
+                                tex_authored_cs=dict(cached_c.tex_authored_cs),
+                                tex_channel_swizzle=dict(cached_c.tex_channel_swizzle),
+                            )
+                            if cloned.udim_tiles:
+                                udim_reg = getattr(resolver, "_tex_udim_tiles", None)
+                                if isinstance(udim_reg, dict):
+                                    for k, v in cloned.udim_tiles.items():
+                                        udim_reg[k] = dict(v)
+                            if cloned.tex_authored_cs:
+                                cs_reg = getattr(resolver, "_tex_authored_cs", None)
+                                if isinstance(cs_reg, dict):
+                                    cs_reg.update(cloned.tex_authored_cs)
+                            ir_cache[cache_key] = cloned
+                            return cloned
                 from usd_composer.renderer.mdl_parser import MdlMaterialParser
                 ir = MdlMaterialParser.compile_to_ir(resolver, mdl_sh, tc, stage, ir)
                 _snapshot_tex_metadata(ir)
                 if ir_cache is not None:
                     ir_cache[cache_key] = ir
+                    if content_key is not None:
+                        ir_cache[content_key] = ir
                 return ir
             else:
                 surf_out = usd_out

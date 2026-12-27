@@ -2740,6 +2740,7 @@ bool OptixSceneManager::prepare_mdl_materials(
         out_error = res.error.empty() ? "generate_ptx_for_materials failed" : res.error;
         return false;
     }
+    out_info.ptx_cache_hit = res.loaded_from_cache;
 
     std::string merged_ptx = merge_mdl_ptx(rt_ptx, res.ptx_code);
     OptixDeviceContext ctx = session_->ctx_state().optix_ctx();

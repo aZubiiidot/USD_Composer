@@ -251,6 +251,102 @@ def _eval_mdl_expr(expr: str) -> Tuple[Any, Optional[str]]:
     return s, None
 
 
+_MDL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MDL_IMPORT_RE = re.compile(r"\b(?:import|using)\s+([.\w:]+)")
+_MDL_PKG_ROOTS_CACHE: Dict[Tuple[str, int, int], List[str]] = {}
+_MDL_STDLIB_PREFIXES = frozenset({
+    "std", "df", "base", "tex", "state", "math", "anno", "limits",
+    "debug", "scene", "nvidia", "omnipbr", "omniglass", "omnisurface", "simpbr",
+})
+
+
+def _infer_mdl_package_roots(mdl_path: str, raw_src: Optional[str] = None) -> List[str]:
+    """Detects valid local MDL package root directory so relative '..::' and package imports resolve."""
+    if not mdl_path:
+        return []
+    norm_p = os.path.normpath(os.path.abspath(mdl_path))
+    if not os.path.isfile(norm_p):
+        d = os.path.dirname(norm_p)
+        return [d] if d and os.path.isdir(d) else []
+    try:
+        st = os.stat(norm_p)
+        ck = (norm_p, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        ck = (norm_p, 0, 0)
+    cached = _MDL_PKG_ROOTS_CACHE.get(ck)
+    if cached is not None:
+        return list(cached)
+
+    if raw_src is None:
+        try:
+            with open(norm_p, "r", encoding="utf-8", errors="ignore") as f:
+                raw_src = f.read(32768)
+        except OSError:
+            raw_src = ""
+    stripped = _strip_mdl_comments(raw_src)
+    imports = _MDL_IMPORT_RE.findall(stripped)
+    max_up = 0
+    local_pkgs: List[str] = []
+    rel_targets: List[Tuple[int, List[str]]] = []
+    for imp in imports:
+        if imp.startswith("..::"):
+            rest = imp
+            up = 0
+            while rest.startswith("..::"):
+                up += 1
+                rest = rest[4:]
+            parts = [p for p in rest.split("::") if p and p != "*"]
+            if up > max_up:
+                max_up = up
+            if len(parts) >= 2:
+                rel_targets.append((up, parts[:-1]))
+        elif not imp.startswith("::") and "::" in imp:
+            parts = [p for p in imp.split("::") if p and p != "*"]
+            if parts and parts[0].lower() not in _MDL_STDLIB_PREFIXES:
+                local_pkgs.append(parts[0])
+
+    parent_dir = os.path.dirname(norm_p)
+    roots: List[str] = []
+    from pathlib import PurePath
+    cur = parent_dir
+    for level in range(1, 5):
+        nxt = os.path.dirname(cur)
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+        if len(PurePath(cur).parts) <= 2:
+            break
+        rel_sub = os.path.relpath(parent_dir, cur)
+        segs = [s for s in PurePath(rel_sub).parts if s not in (".", "")]
+        if not segs or not all(_MDL_IDENT_RE.match(s) for s in segs):
+            break
+        base_low = os.path.basename(cur).lower()
+        matches_rel = False
+        if max_up > 0 and level >= max_up:
+            matches_rel = True
+            for up, tparts in rel_targets:
+                up_base = parent_dir
+                for _ in range(up):
+                    up_base = os.path.dirname(up_base)
+                cand_mod = os.path.join(up_base, *tparts[:-1], f"{tparts[-1]}.mdl") if len(tparts) >= 1 else ""
+                if cand_mod and os.path.isfile(cand_mod) and level >= up:
+                    matches_rel = True
+        matches_pkg = any(os.path.isdir(os.path.join(cur, pk)) or os.path.isfile(os.path.join(cur, f"{pk}.mdl")) for pk in local_pkgs)
+        if matches_pkg or matches_rel or base_low in ("mdl", "mdl_library"):
+            roots.append(cur)
+            if base_low in ("mdl", "mdl_library") or matches_pkg:
+                break
+        if level == max_up and max_up > 0 and not roots:
+            roots.append(cur)
+
+    if not roots and parent_dir and os.path.isdir(parent_dir):
+        roots = [parent_dir]
+    if len(_MDL_PKG_ROOTS_CACHE) >= 2048:
+        _MDL_PKG_ROOTS_CACHE.clear()
+    _MDL_PKG_ROOTS_CACHE[ck] = list(roots)
+    return list(roots)
+
+
 def _classify_base_model(ident: str) -> str:
     """Maps MDL target or shader subidentifier onto canonical Omni* base models."""
     low = (ident or "").lower()
@@ -329,6 +425,8 @@ def get_default_mdl_search_paths() -> List[str]:
 
 class MdlMaterialParser:
     """Parses UsdShade MDL surface shaders and local .mdl wrappers into CompiledMaterialIR."""
+
+    _PARSE_MDL_FILE_CACHE: Dict[Tuple[str, int, int, str], MdlParsedMaterial] = {}
 
     _BUILTIN_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "OmniPBR": {
@@ -440,21 +538,60 @@ class MdlMaterialParser:
             parsed.base_model = _classify_base_model(target_material) or "OmniPBR"
             return parsed
 
-        with open(mdl_path, "r", encoding="utf-8", errors="ignore") as f:
+        norm_p = os.path.normpath(os.path.abspath(mdl_path))
+        try:
+            st = os.stat(norm_p)
+            pcache_k = (norm_p, int(st.st_mtime_ns), int(st.st_size), str(target_material or ""))
+        except OSError:
+            pcache_k = None
+        if pcache_k is not None:
+            cached_p = cls._PARSE_MDL_FILE_CACHE.get(pcache_k)
+            if cached_p is not None:
+                return MdlParsedMaterial(
+                    base_model=cached_p.base_model,
+                    mdl_file_path=mdl_path,
+                    subidentifier=cached_p.subidentifier,
+                    params=dict(cached_p.params),
+                    tex_gamma_hints=dict(cached_p.tex_gamma_hints),
+                    tex_attr_map={},
+                    is_supported_builtin=cached_p.is_supported_builtin,
+                )
+
+        with open(norm_p, "r", encoding="utf-8", errors="ignore") as f:
             raw_src = f.read()
         src = _strip_annotations(_strip_mdl_comments(raw_src))
+
+        # Populate package-root cache cleanly using already-read raw source
+        _infer_mdl_package_roots(norm_p, raw_src=raw_src)
 
         # Locate export material <Name>(...) = <Target>(...)
         m_mat = re.search(r"\bexport\s+material\s+([A-Za-z_]\w*)\s*\(", src)
         if not m_mat:
             parsed.base_model = _classify_base_model(target_material) or "custom"
             parsed.is_supported_builtin = parsed.base_model in cls._BUILTIN_DEFAULTS
+            if pcache_k is not None:
+                if len(cls._PARSE_MDL_FILE_CACHE) >= 2048:
+                    cls._PARSE_MDL_FILE_CACHE.clear()
+                cls._PARSE_MDL_FILE_CACHE[pcache_k] = parsed
+                return MdlParsedMaterial(
+                    base_model=parsed.base_model,
+                    mdl_file_path=mdl_path,
+                    subidentifier=parsed.subidentifier,
+                    params=dict(parsed.params),
+                    tex_gamma_hints=dict(parsed.tex_gamma_hints),
+                    tex_attr_map={},
+                    is_supported_builtin=parsed.is_supported_builtin,
+                )
             return parsed
 
         parsed.subidentifier = parsed.subidentifier or m_mat.group(1)
         param_open = m_mat.end() - 1
         param_close = _find_matching_paren(src, param_open)
         if param_close == -1:
+            if pcache_k is not None:
+                if len(cls._PARSE_MDL_FILE_CACHE) >= 2048:
+                    cls._PARSE_MDL_FILE_CACHE.clear()
+                cls._PARSE_MDL_FILE_CACHE[pcache_k] = parsed
             return parsed
 
         # 1. Parameter defaults declared on exported material itself
@@ -510,6 +647,19 @@ class MdlMaterialParser:
             else:
                 parsed.base_model = "custom"
                 parsed.is_supported_builtin = False
+
+        if pcache_k is not None:
+            if len(cls._PARSE_MDL_FILE_CACHE) >= 2048:
+                cls._PARSE_MDL_FILE_CACHE.clear()
+            cls._PARSE_MDL_FILE_CACHE[pcache_k] = MdlParsedMaterial(
+                base_model=parsed.base_model,
+                mdl_file_path=mdl_path,
+                subidentifier=parsed.subidentifier,
+                params=dict(parsed.params),
+                tex_gamma_hints=dict(parsed.tex_gamma_hints),
+                tex_attr_map={},
+                is_supported_builtin=parsed.is_supported_builtin,
+            )
         return parsed
 
     @classmethod
@@ -657,7 +807,7 @@ class MdlMaterialParser:
 
         if parsed.base_model == "custom" or not parsed.is_supported_builtin:
             distilled_ir = MdlSdkDistiller.distill_to_ir(
-                resolver, parsed, tc, stage, ir, bake_resolution=256
+                resolver, parsed, tc, stage, ir, bake_resolution=64
             )
             if distilled_ir is not None:
                 return distilled_ir
@@ -933,6 +1083,7 @@ class MdlSdkDistiller:
     _bake_cache_dir: Optional[str] = None
     _last_error: Optional[str] = None
     _session_distill_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    _failed_distill_cache: Dict[Tuple[Any, ...], str] = {}
     _live_class_entries: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     _registered_search_paths: set = set()
 
@@ -1047,6 +1198,40 @@ class MdlSdkDistiller:
         except Exception:
             return None
 
+    @staticmethod
+    def _apply_scalar_overrides_to_res(
+        res: Dict[str, Any],
+        scalar_overrides: Dict[str, Any],
+    ) -> None:
+        """Applies direct scalar/color overrides cleanly to cached OpenGL preview fields when unbaked."""
+        has_base_bake = bool(res.get("_baked_paths", {}).get("base") or res.get("base_color_bake") is not None)
+        has_rough_bake = bool(res.get("_baked_paths", {}).get("rough") or res.get("roughness_bake") is not None)
+        has_metal_bake = bool(res.get("_baked_paths", {}).get("metal") or res.get("metallic_bake") is not None)
+        has_op_bake = bool(res.get("_baked_paths", {}).get("opacity") or res.get("opacity_bake") is not None)
+        for k, v in scalar_overrides.items():
+            kl = k.lower()
+            if isinstance(v, tuple) and len(v) >= 3:
+                c3 = (float(v[0]), float(v[1]), float(v[2]))
+                if not has_base_bake and kl in (
+                    "base_color", "diffuse_color", "diffuse_color_constant", "diffuse_tint",
+                    "albedo_color", "tint", "color", "base_albedo", "diffuse_reflection_color",
+                ):
+                    res["base_color"] = c3
+                elif kl in ("emissive_color", "emission_color"):
+                    res["emission_color"] = c3
+                elif kl in ("transmission_color", "glass_color"):
+                    res["transmission_color"] = c3
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                if not has_rough_bake and ("roughness" in kl and "coat" not in kl and "influence" not in kl):
+                    res["roughness"] = max(0.04, min(1.0, fv))
+                elif not has_metal_bake and ("metallic" in kl or "metalness" in kl) and "influence" not in kl:
+                    res["metallic"] = max(0.0, min(1.0, fv))
+                elif not has_op_bake and kl in ("opacity", "opacity_constant", "cutout_opacity"):
+                    res["opacity"] = max(0.0, min(1.0, fv))
+                elif kl in ("ior", "glass_ior"):
+                    res["ior"] = max(1.0, min(4.0, fv))
+
     @classmethod
     def distill_to_ir(
         cls,
@@ -1055,14 +1240,14 @@ class MdlSdkDistiller:
         tc: Any,
         stage: Optional[Usd.Stage],
         ir: Any,
-        bake_resolution: int = 256,
+        bake_resolution: int = 64,
         target_model: str = "transmissive_pbr",
     ) -> Optional[Any]:
         """Compiles & distills parsed MDL material via native libmdl_sdk.dll and returns updated CompiledMaterialIR."""
         mdl_ref = parsed.mdl_file_path or parsed.subidentifier
         if not mdl_ref:
             return None
-        extra_dirs = [os.path.dirname(parsed.mdl_file_path)] if parsed.mdl_file_path else []
+        extra_dirs = _infer_mdl_package_roots(parsed.mdl_file_path) if parsed.mdl_file_path else []
         if not cls.ensure_initialized(extra_dirs):
             return None
 
@@ -1079,126 +1264,293 @@ class MdlSdkDistiller:
         overrides: Dict[str, Any] = {}
         scalar_overrides: Dict[str, Any] = {}
         struct_items: List[Tuple[str, Any]] = []
+        ov_disk_items: List[Tuple[str, Any]] = []
         for k, v in (parsed.params or {}).items():
             if isinstance(v, str) and (os.path.exists(v) or k in parsed.tex_gamma_hints):
                 hint = parsed.tex_gamma_hints.get(k, "default").lower()
                 g = 2.2 if "srgb" in hint else (1.0 if "linear" in hint else 0.0)
                 if os.path.exists(v):
-                    ov = {"kind": "texture", "path": v, "gamma": g}
+                    norm_v = os.path.normpath(os.path.abspath(v))
+                    ov = {"kind": "texture", "path": norm_v, "gamma": g}
                     overrides[k] = ov
-                    struct_items.append((k, (v, g)))
+                    struct_items.append((k, (norm_v, g)))
+                    try:
+                        tst = os.stat(norm_v)
+                        ov_disk_items.append((k, ("tex", norm_v, int(tst.st_mtime_ns), int(tst.st_size), g)))
+                    except OSError:
+                        ov_disk_items.append((k, ("tex", norm_v, 0, 0, g)))
                 else:
                     ov = {"kind": "string", "value": v}
                     overrides[k] = ov
                     struct_items.append((k, ("string", v)))
+                    ov_disk_items.append((k, ("string", v)))
             elif isinstance(v, (bool, int, float, tuple, list)):
                 nv = tuple(float(x) for x in v) if isinstance(v, (tuple, list)) else v
                 overrides[k] = nv
                 scalar_overrides[k] = nv
+                ov_disk_items.append((k, nv))
 
         ov_sig = tuple(
             (k, (v.get("path"), v.get("gamma")) if isinstance(v, dict) else v)
             for k, v in sorted(overrides.items())
         )
+        norm_mdl_ref = os.path.normpath(os.path.abspath(mdl_ref)) if parsed.mdl_file_path and os.path.isfile(mdl_ref) else str(mdl_ref)
         mdl_mtime = 0
+        mdl_size = 0
         try:
             if parsed.mdl_file_path and os.path.isfile(parsed.mdl_file_path):
-                mdl_mtime = int(os.stat(parsed.mdl_file_path).st_mtime_ns)
+                mst = os.stat(parsed.mdl_file_path)
+                mdl_mtime = int(mst.st_mtime_ns)
+                mdl_size = int(mst.st_size)
         except Exception as _exc:
             _LOGGER.debug("stat mtime failed for MDL %s: %s", parsed.mdl_file_path, _exc)
 
+        mod_fail_key = (
+            norm_mdl_ref,
+            parsed.subidentifier or "",
+            mdl_mtime,
+            mdl_size,
+            tuple(extra_dirs),
+            str(target_model or "transmissive_pbr"),
+        )
+        cached_mod_err = cls._failed_distill_cache.get(mod_fail_key)
+        if cached_mod_err:
+            cls._last_error = cached_mod_err
+            return None
+
         shader_key = str(getattr(ir, "mdl_shader_path", "") or "")
+        # Omit shader_key from struct_key so distinct /Looks materials with the same .mdl share ICompiled_material
         struct_key = (
-            shader_key,
-            mdl_ref,
+            norm_mdl_ref,
             parsed.subidentifier or "",
             tuple(sorted(struct_items)),
             round(float(mpu), 6),
             int(bake_resolution),
             str(target_model or "transmissive_pbr"),
             mdl_mtime,
+            mdl_size,
         )
         cache_key = (
-            mdl_ref,
+            norm_mdl_ref,
             parsed.subidentifier or "",
             ov_sig,
             round(float(mpu), 6),
             int(bake_resolution),
             str(target_model or "transmissive_pbr"),
             mdl_mtime,
+            mdl_size,
         )
+        full_fail_key = cache_key + (tuple(extra_dirs),)
+        cached_full_err = cls._failed_distill_cache.get(full_fail_key)
+        if cached_full_err:
+            cls._last_error = cached_full_err
+            return None
 
-        res = None
+        res = cls._session_distill_cache.get(cache_key)
+        if res is not None and not _NATIVE.mdl_has_compiled_handle(str(res.get("compiled_handle") or "")):
+            res = None
+
         reused_live_class = False
-        if shader_key and struct_key in cls._live_class_entries:
+        if res is None and struct_key in cls._live_class_entries:
             prev_entry = cls._live_class_entries[struct_key]
             prev_res = prev_entry.get("res")
             prev_scalar = prev_entry.get("scalar_overrides", {})
+            prev_shader_key = str(prev_entry.get("shader_key") or "")
             prev_handle = str((prev_res or {}).get("compiled_handle") or "")
             removed_keys = [k for k in prev_scalar if k not in scalar_overrides]
             changed_keys = [k for k, v in scalar_overrides.items() if prev_scalar.get(k) != v]
-            if prev_res and prev_handle and not removed_keys:
-                if not changed_keys or (
+            if prev_res and prev_handle and _NATIVE.mdl_has_compiled_handle(prev_handle) and not removed_keys:
+                same_shader = bool(shader_key and prev_shader_key == shader_key)
+                if not changed_keys:
+                    res = prev_res
+                    reused_live_class = True
+                elif same_shader and (
                     hasattr(_NATIVE, "mdl_supports_arg_block_params")
                     and _NATIVE.mdl_supports_arg_block_params(prev_handle, changed_keys)
                 ):
-                    res = prev_res
+                    res = dict(prev_res)
+                    cls._apply_scalar_overrides_to_res(res, scalar_overrides)
                     prev_entry["scalar_overrides"] = dict(scalar_overrides)
                     reused_live_class = True
+                elif not same_shader and hasattr(_NATIVE, "mdl_clone_compiled_handle"):
+                    has_switch_change = any(
+                        isinstance(scalar_overrides[k], (bool, int)) or isinstance(prev_scalar.get(k), (bool, int))
+                        for k in changed_keys
+                    )
+                    if not has_switch_change:
+                        cloned_h = _NATIVE.mdl_clone_compiled_handle(prev_handle, scalar_overrides)
+                        if cloned_h:
+                            res = dict(prev_res)
+                            res["compiled_handle"] = cloned_h
+                            cls._apply_scalar_overrides_to_res(res, scalar_overrides)
+                            cls._session_distill_cache[cache_key] = res
+                            reused_live_class = True
 
-        if res is None:
-            res = cls._session_distill_cache.get(cache_key)
+        import hashlib
+        import json
+        disk_key = (
+            2,
+            norm_mdl_ref,
+            mdl_mtime,
+            mdl_size,
+            parsed.subidentifier or "",
+            tuple(sorted(ov_disk_items)),
+            round(float(mpu), 6),
+            int(bake_resolution),
+            str(target_model or "transmissive_pbr"),
+        )
+        in_hash = hashlib.sha1(repr(disk_key).encode("utf-8")).hexdigest()[:24]
+        disk_cache_path = os.path.join(cls._get_bake_dir(), f"distill_{in_hash}.json")
+
+        if res is None and int(bake_resolution) > 0 and os.path.isfile(disk_cache_path):
+            try:
+                with open(disk_cache_path, "r", encoding="utf-8") as mf:
+                    manifest = json.load(mf)
+                baked_paths = manifest.get("baked_paths") or {}
+                bakes_ok = all(isinstance(bp, str) and os.path.isfile(bp) for bp in baked_paths.values() if bp)
+                if (
+                    isinstance(manifest, dict)
+                    and int(manifest.get("cache_version", 0)) == 2
+                    and int(manifest.get("mdl_mtime", -1)) == mdl_mtime
+                    and int(manifest.get("mdl_size", -1)) == mdl_size
+                    and int(manifest.get("bake_resolution", -1)) == int(bake_resolution)
+                    and bakes_ok
+                ):
+                    comp_res = _NATIVE.mdl_distill_material(
+                        mdl_ref,
+                        parsed.subidentifier or "",
+                        overrides,
+                        float(mpu),
+                        0,
+                        str(target_model or "transmissive_pbr"),
+                    )
+                    if comp_res and comp_res.get("ok"):
+                        res = {
+                            "ok": True,
+                            "compiled_handle": comp_res.get("compiled_handle"),
+                            "compiled_hash": manifest.get("compiled_hash") or comp_res.get("compiled_hash"),
+                            "distilled_target": manifest.get("distilled_target", "transmissive_pbr"),
+                            "base_color": tuple(manifest.get("base_color", (0.8, 0.8, 0.8))),
+                            "roughness": float(manifest.get("roughness", 0.5)),
+                            "metallic": float(manifest.get("metallic", 0.0)),
+                            "ior": float(manifest.get("ior", 1.5)),
+                            "specular_weight": float(manifest.get("specular_weight", 1.0)),
+                            "opacity": float(manifest.get("opacity", 1.0)),
+                            "transmission": float(manifest.get("transmission", 0.0)),
+                            "transmission_color": tuple(manifest.get("transmission_color", (1.0, 1.0, 1.0))),
+                            "coat_weight": float(manifest.get("coat_weight", 0.0)),
+                            "coat_roughness": float(manifest.get("coat_roughness", 0.1)),
+                            "coat_ior": float(manifest.get("coat_ior", 1.5)),
+                            "emission_color": tuple(manifest.get("emission_color", (0.0, 0.0, 0.0))),
+                            "emission_weight": float(manifest.get("emission_weight", 0.0)),
+                            "thin_walled": bool(manifest.get("thin_walled", False)),
+                            "resource_files": list(manifest.get("resource_files") or comp_res.get("resource_files") or ()),
+                            "base_color_tex": manifest.get("base_color_tex", ""),
+                            "roughness_tex": manifest.get("roughness_tex", ""),
+                            "metallic_tex": manifest.get("metallic_tex", ""),
+                            "normal_tex": manifest.get("normal_tex", ""),
+                            "opacity_tex": manifest.get("opacity_tex", ""),
+                            "emission_tex": manifest.get("emission_tex", ""),
+                            "_baked_paths": dict(baked_paths),
+                        }
+                        cls._session_distill_cache[cache_key] = res
+            except Exception as _exc:
+                _LOGGER.debug("MDL disk manifest read skipped (%s): %s", disk_cache_path, _exc)
+                res = None
+
         if res is None:
             cls._last_error = None
             from usd_composer.core.busy_progress import busy_scope
             mdl_label = os.path.basename(str(mdl_ref)) or str(parsed.subidentifier or "MDL")
             with busy_scope(f"Distilling MDL: {mdl_label}"):
-                res = _NATIVE.mdl_distill_material(
-                    mdl_ref,
-                    parsed.subidentifier or "",
-                    overrides,
-                    float(mpu),
-                    int(bake_resolution),
-                    str(target_model or "transmissive_pbr"),
-                )
+                try:
+                    res = _NATIVE.mdl_distill_material(
+                        mdl_ref,
+                        parsed.subidentifier or "",
+                        overrides,
+                        float(mpu),
+                        int(bake_resolution),
+                        str(target_model or "transmissive_pbr"),
+                    )
+                except Exception as _exc:
+                    res = {"ok": False, "error": str(_exc)}
             if not res or not res.get("ok"):
                 err_txt = str((res or {}).get("error") or f"MDL distill failed for {mdl_label}")
                 cls._last_error = err_txt
                 _LOGGER.warning("mdl_distill_material failed for %s: %s", mdl_label, err_txt)
+                if len(cls._failed_distill_cache) >= 2048:
+                    cls._failed_distill_cache.clear()
+                if (
+                    "load_module(" in err_txt
+                    or "Material definition '" in err_txt
+                    or "Module DB element missing" in err_txt
+                ):
+                    cls._failed_distill_cache[mod_fail_key] = err_txt
+                else:
+                    cls._failed_distill_cache[full_fail_key] = err_txt
                 return None
+
+            h_str = str(res.get("compiled_hash") or in_hash)
+            baked_paths = {
+                "base": cls._save_baked_map(h_str, "base", res.get("base_color_bake")) or "",
+                "rough": cls._save_baked_map(h_str, "rough", res.get("roughness_bake")) or "",
+                "metal": cls._save_baked_map(h_str, "metal", res.get("metallic_bake")) or "",
+                "norm": cls._save_baked_map(h_str, "norm", res.get("normal_bake")) or "",
+                "opacity": cls._save_baked_map(h_str, "opacity", res.get("opacity_bake")) or "",
+                "em": cls._save_baked_map(h_str, "em", res.get("emission_bake")) or "",
+            }
+            res["_baked_paths"] = baked_paths
             cls._session_distill_cache[cache_key] = res
-            if shader_key:
+            if struct_key not in cls._live_class_entries:
                 cls._live_class_entries[struct_key] = {
+                    "shader_key": shader_key,
                     "res": res,
                     "scalar_overrides": dict(scalar_overrides),
                 }
-            # Persist lightweight JSON manifest in shader_cache/mdl/ alongside baked PNGs
-            try:
-                import json, hashlib
-                j_hash = str(res.get("compiled_hash") or hashlib.sha1(repr(cache_key).encode()).hexdigest()[:16])
-                manifest_path = os.path.join(cls._get_bake_dir(), f"{j_hash}.json")
-                if not os.path.isfile(manifest_path):
+            # Persist reusable disk manifest in shader_cache/mdl/ alongside baked PNGs
+            if int(bake_resolution) > 0:
+                try:
                     manifest = {
-                        "mdl_ref": mdl_ref,
+                        "cache_version": 2,
+                        "mdl_ref": norm_mdl_ref,
+                        "mdl_mtime": mdl_mtime,
+                        "mdl_size": mdl_size,
                         "subidentifier": parsed.subidentifier or "",
+                        "bake_resolution": int(bake_resolution),
                         "distilled_target": res.get("distilled_target"),
                         "compiled_hash": res.get("compiled_hash"),
                         "base_color": list(res.get("base_color", (0.8, 0.8, 0.8))),
                         "roughness": float(res.get("roughness", 0.5)),
                         "metallic": float(res.get("metallic", 0.0)),
                         "ior": float(res.get("ior", 1.5)),
+                        "specular_weight": float(res.get("specular_weight", 1.0)),
                         "opacity": float(res.get("opacity", 1.0)),
                         "transmission": float(res.get("transmission", 0.0)),
+                        "transmission_color": list(res.get("transmission_color", (1.0, 1.0, 1.0))),
                         "coat_weight": float(res.get("coat_weight", 0.0)),
+                        "coat_roughness": float(res.get("coat_roughness", 0.1)),
+                        "coat_ior": float(res.get("coat_ior", 1.5)),
+                        "emission_color": list(res.get("emission_color", (0.0, 0.0, 0.0))),
                         "emission_weight": float(res.get("emission_weight", 0.0)),
+                        "thin_walled": bool(res.get("thin_walled", False)),
                         "resource_files": list(res.get("resource_files") or ()),
+                        "base_color_tex": str(res.get("base_color_tex") or ""),
+                        "roughness_tex": str(res.get("roughness_tex") or ""),
+                        "metallic_tex": str(res.get("metallic_tex") or ""),
+                        "normal_tex": str(res.get("normal_tex") or ""),
+                        "opacity_tex": str(res.get("opacity_tex") or ""),
+                        "emission_tex": str(res.get("emission_tex") or ""),
+                        "baked_paths": baked_paths,
                     }
-                    with open(manifest_path, "w", encoding="utf-8") as mf:
+                    tmp_mf = f"{disk_cache_path}.{os.getpid()}.tmp"
+                    with open(tmp_mf, "w", encoding="utf-8") as mf:
                         json.dump(manifest, mf, indent=2)
-            except Exception as _exc:
-                _LOGGER.debug("Failed writing MDL manifest cache %s: %s", mdl_ref, _exc)
-        elif shader_key and not reused_live_class:
+                    os.replace(tmp_mf, disk_cache_path)
+                except Exception as _exc:
+                    _LOGGER.debug("Failed writing MDL manifest cache %s: %s", mdl_ref, _exc)
+        elif not reused_live_class and struct_key not in cls._live_class_entries:
             cls._live_class_entries[struct_key] = {
+                "shader_key": shader_key,
                 "res": res,
                 "scalar_overrides": dict(scalar_overrides),
             }
@@ -1234,37 +1586,38 @@ class MdlSdkDistiller:
             ir.double_sided = True
 
         # Baked procedural textures or direct resolved texture paths
-        b_base = cls._save_baked_map(h, "base", res.get("base_color_bake"))
+        baked_p = res.get("_baked_paths") or {}
+        b_base = baked_p.get("base") or cls._save_baked_map(h, "base", res.get("base_color_bake"))
         t_base = res.get("base_color_tex") or ""
         if b_base or (t_base and os.path.exists(t_base)):
             ir.diffuse_tex_path = b_base or t_base
             ir.base_color = (1.0, 1.0, 1.0)
 
-        b_rough = cls._save_baked_map(h, "rough", res.get("roughness_bake"))
+        b_rough = baked_p.get("rough") or cls._save_baked_map(h, "rough", res.get("roughness_bake"))
         t_rough = res.get("roughness_tex") or ""
         if b_rough or (t_rough and os.path.exists(t_rough)):
             ir.roughness_tex_path = b_rough or t_rough
             ir.roughness = 1.0
 
-        b_met = cls._save_baked_map(h, "metal", res.get("metallic_bake"))
+        b_met = baked_p.get("metal") or cls._save_baked_map(h, "metal", res.get("metallic_bake"))
         t_met = res.get("metallic_tex") or ""
         if b_met or (t_met and os.path.exists(t_met)):
             ir.metallic_tex_path = b_met or t_met
             ir.metallic = 1.0
 
-        b_norm = cls._save_baked_map(h, "norm", res.get("normal_bake"))
+        b_norm = baked_p.get("norm") or cls._save_baked_map(h, "norm", res.get("normal_bake"))
         t_norm = res.get("normal_tex") or ""
         if b_norm or (t_norm and os.path.exists(t_norm)):
             ir.normal_tex_path = b_norm or t_norm
 
-        b_op = cls._save_baked_map(h, "opacity", res.get("opacity_bake"))
+        b_op = baked_p.get("opacity") or cls._save_baked_map(h, "opacity", res.get("opacity_bake"))
         t_op = res.get("opacity_tex") or ""
         if b_op or (t_op and os.path.exists(t_op)):
             ir.opacity_tex_path = b_op or t_op
             op_thr = float(res.get("opacity_threshold", 0.0) or 0.0)
             ir.alpha_cutout = bool(op_thr > 1e-4 and ir.transmission <= 0.01)
 
-        b_em = cls._save_baked_map(h, "em", res.get("emission_bake"))
+        b_em = baked_p.get("em") or cls._save_baked_map(h, "em", res.get("emission_bake"))
         t_em = res.get("emission_tex") or ""
         if b_em or (t_em and os.path.exists(t_em)):
             ir.emission_tex_path = b_em or t_em

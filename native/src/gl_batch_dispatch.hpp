@@ -84,7 +84,7 @@ struct TranslucentDrawLocs {
 };
 
 /// Executes sorted non-instanced translucent draws with redundant texture/frontface state elision.
-/// Each row in meta_u32 is 8 uint32: [vao, mat_id, vert_count, is_cw, tex_arr, norm_arr, scalar_arr, is_double_sided].
+/// Each row in meta_u32 is 8 uint32: [vao, mat_id, vert_count, is_cw, tex_arr, norm_arr, scalar_arr, flags(b0=dbl,b1=single_pass)].
 /// Each row in mats_f32 is 26 float32: [model(16), norm_mat(9), batch_extent(1)].
 std::tuple<bool, uint32_t> gl_batch_draw_translucent(
     const TranslucentDrawLocs& locs,
@@ -92,6 +92,19 @@ std::tuple<bool, uint32_t> gl_batch_draw_translucent(
     const uint32_t* meta_u32,
     const float* mats_f32,
     uint32_t num_draws
+);
+
+/// Executes sorted instanced translucent draws using one streaming VBO upload + state elision.
+/// Each row in meta_u32 is 10 uint32: [vao, mat_id, vert_count, is_cw, tex_arr, norm_arr, scalar_arr, flags, inst_offset, inst_count].
+std::tuple<bool, uint32_t> gl_batch_draw_translucent_instanced(
+    const TranslucentDrawLocs& locs,
+    bool dual_pass,
+    uint32_t stream_vbo,
+    const uint32_t* meta_u32,
+    const float* extent_f32,
+    uint32_t num_draws,
+    const float* all_inst_mats_f32,
+    uint32_t total_inst_mats
 );
 
 }  // namespace uc_gl

@@ -402,11 +402,10 @@ class GLPostFXMixin:
             return False
 
     def begin_msaa_frame(self, w: int, h: int, default_fbo: int = 0, draw_mode: Optional[str] = None) -> int:
-        is_draft = (getattr(self, "quality_preset", "High") == "Draft")
         eff_mode = draw_mode if draw_mode is not None else getattr(self, "_last_draw_mode", "Smooth Shaded")
         is_shaded = (eff_mode in ("Smooth Shaded", "Flat Shaded", "Wireframe On Surface"))
         aa_mode = str(getattr(self, "aa_mode", "TAA"))
-        if (is_draft or not is_shaded) and self.enable_aa and aa_mode != "Off" and int(getattr(self, "aa_msaa_samples", 4)) > 1:
+        if (not is_shaded) and self.enable_aa and aa_mode != "Off" and int(getattr(self, "aa_msaa_samples", 4)) > 1:
             if self._ensure_msaa_fbo(w, h, int(self.aa_msaa_samples)):
                 GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._msaa_fbo)
                 return self._msaa_fbo

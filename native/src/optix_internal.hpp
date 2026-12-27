@@ -113,6 +113,7 @@ public:
     int cuda_runtime_version() const { return cuda_runtime_ver_; }
     uint32_t ser_flags() const { return ser_flags_; }
     bool validation_enabled() const { return validation_enabled_; }
+    const std::string& cache_location() const { return cache_location_; }
 
 private:
     void destroy_smoke_pipeline();
@@ -123,6 +124,7 @@ private:
     OptixDeviceContext optix_ctx_ = nullptr;
 
     std::string device_name_;
+    std::string cache_location_;
     int cuda_driver_ver_ = 0;
     int cuda_runtime_ver_ = 0;
     uint32_t ser_flags_ = 0;
@@ -335,6 +337,7 @@ public:
         std::vector<std::vector<int32_t>> tex_uvtile_v;
         uint32_t light_profile_count = 0;
         uint32_t bsdf_measurement_count = 0;
+        bool ptx_cache_hit = false;
     };
     bool prepare_mdl_materials(
         const std::vector<std::string>& compiled_handles,
