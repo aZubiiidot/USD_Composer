@@ -58,6 +58,33 @@ function Invoke-IsolatedEnv {
     $env:OCIO = ""
 }
 
+function Invoke-Native {
+    <# Runs an external command safely under Windows PowerShell 5.1 ErrorActionPreference=Stop without 2>&1 traps. #>
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Command,
+        [string]$FailureMessage = "",
+        [switch]$Quiet
+    )
+    $prevEap = $ErrorActionPreference
+    $global:LASTEXITCODE = 0
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($Quiet) {
+            & $Command 1>$null 2>$null
+        } else {
+            & $Command | Out-Host
+        }
+        $rc = [int]$LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($FailureMessage -and $rc -ne 0) {
+        throw "$FailureMessage (exit code: $rc)"
+    }
+    return $rc
+}
+
 function Verify-FileSha256 {
     param([string]$FilePath, [string]$ExpectedSha256)
     if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
@@ -121,22 +148,19 @@ try {
     }
 
     # Ensure pip is available
-    & $PythonExe -s -m pip --version 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    if ((Invoke-Native { & $PythonExe -s -m pip --version } -Quiet) -ne 0) {
         Write-Host "      Bootstrapping pip via ensurepip..."
-        & $PythonExe -s -m ensurepip --upgrade
+        [void](Invoke-Native { & $PythonExe -s -m ensurepip --upgrade } -FailureMessage "ensurepip failed.")
     }
 
     # ------------------------------------------------------------------
     # 2. Python Requirements (NEVER install PyPI usd-core!)
     # ------------------------------------------------------------------
     Write-Host "[2/8] Installing Python dependencies from requirements.txt..." -ForegroundColor Yellow
-    & $PythonExe -s -m pip show usd-core >$null 2>&1
-    if ($LASTEXITCODE -eq 0) {
+    if ((Invoke-Native { & $PythonExe -s -m pip show usd-core } -Quiet) -eq 0) {
         throw "Detected PyPI 'usd-core' in $RuntimeDir! Uninstall it (`python -m pip uninstall -y usd-core`) so custom OpenUSD ABI & usdMdl are preserved."
     }
-    & $PythonExe -s -m pip install --no-user -r (Join-Path $RepoRoot "requirements.txt")
-    if ($LASTEXITCODE -ne 0) { throw "pip install failed." }
+    [void](Invoke-Native { & $PythonExe -s -m pip install --no-user -r (Join-Path $RepoRoot "requirements.txt") } -FailureMessage "pip install failed.")
 
     # ------------------------------------------------------------------
     # 3. Clean Windows 11 C++ Runtime / OpenMP / Intel TBB Verification
@@ -177,25 +201,28 @@ try {
             $srcUsd = Join-Path $ThirdPartyDir "_build_openusd\OpenUSD"
             if (-not (Test-Path -LiteralPath $srcUsd)) {
                 New-Item -ItemType Directory -Path (Split-Path $srcUsd) -Force | Out-Null
-                git clone --branch v26.11 --depth 1 https://github.com/PixarAnimationStudios/OpenUSD.git $srcUsd
-                if ($LASTEXITCODE -ne 0) { throw "Failed to clone OpenUSD v26.11" }
+                [void](Invoke-Native { git clone --branch v26.11 --depth 1 https://github.com/PixarAnimationStudios/OpenUSD.git $srcUsd } -FailureMessage "Failed to clone OpenUSD v26.11")
             }
             if ($NeedUsdSdk) {
-                & $PythonExe (Join-Path $srcUsd "build_scripts\build_usd.py") `
-                    --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --no-usdview --build-shared --build-variant release `
-                    $OpenUsdDir
-                if ($LASTEXITCODE -ne 0) { throw "OpenUSD source build failed." }
+                [void](Invoke-Native {
+                    & $PythonExe (Join-Path $srcUsd "build_scripts\build_usd.py") `
+                        --materialx --no-tests --no-docs --no-examples --no-tutorials --no-imaging --no-usdview --build-shared --build-variant release `
+                        $OpenUsdDir
+                } -FailureMessage "OpenUSD source build failed.")
             }
             $srcMdlPlug = Join-Path $ThirdPartyDir "_build_usd_mdl\usd-mdl"
             if (-not (Test-Path -LiteralPath $srcMdlPlug)) {
                 New-Item -ItemType Directory -Path (Split-Path $srcMdlPlug) -Force | Out-Null
-                git clone --depth 1 https://github.com/NVIDIA-Omniverse/usd-mdl.git $srcMdlPlug
-                if ($LASTEXITCODE -ne 0) { throw "Failed to clone NVIDIA usd-mdl" }
+                [void](Invoke-Native { git clone --depth 1 https://github.com/NVIDIA-Omniverse/usd-mdl.git $srcMdlPlug } -FailureMessage "Failed to clone NVIDIA usd-mdl")
                 $patchFile = Join-Path $RepoRoot "patches\plugin_loader_distiller.patch"
                 if (Test-Path -LiteralPath $patchFile) {
                     Push-Location $srcMdlPlug
-                    git apply $patchFile
-                    Pop-Location
+                    try {
+                        [void](Invoke-Native { git apply $patchFile } -FailureMessage "Failed to apply patches/plugin_loader_distiller.patch")
+                    }
+                    finally {
+                        Pop-Location
+                    }
                 }
             }
             if ($NeedUsdMdl) {
@@ -217,19 +244,18 @@ try {
                 if (-not (Test-Path -LiteralPath "$mdlConfigDir/mdl-config.cmake")) {
                     throw "mdl-config.cmake not found under $mdlConfigDir"
                 }
-                cmake -S $srcMdlPlug -B $mdlPlugBuild @genArgs -A x64 `
-                    "-DCMAKE_PREFIX_PATH=$usdFwd;$usdFwd/lib/cmake;$mdlFwd;$mdlConfigDir" `
-                    "-Dpxr_DIR=$usdFwd" `
-                    "-DTBB_DIR=$tbbDir" `
-                    "-DMaterialX_DIR=$mtlxDir" `
-                    "-Dmdl_DIR=$mdlConfigDir" `
-                    "-DPython3_EXECUTABLE=$pyFwd" `
-                    "-DCMAKE_INSTALL_PREFIX=$mdlPlugFwd"
-                if ($LASTEXITCODE -ne 0) { throw "usd-mdl CMake configure failed." }
-                cmake --build $mdlPlugBuild --config Release
-                if ($LASTEXITCODE -ne 0) { throw "usd-mdl CMake build failed." }
-                cmake --install $mdlPlugBuild --config Release
-                if ($LASTEXITCODE -ne 0) { throw "usd-mdl source build failed." }
+                [void](Invoke-Native {
+                    cmake -S $srcMdlPlug -B $mdlPlugBuild @genArgs -A x64 `
+                        "-DCMAKE_PREFIX_PATH=$usdFwd;$usdFwd/lib/cmake;$mdlFwd;$mdlConfigDir" `
+                        "-Dpxr_DIR=$usdFwd" `
+                        "-DTBB_DIR=$tbbDir" `
+                        "-DMaterialX_DIR=$mtlxDir" `
+                        "-Dmdl_DIR=$mdlConfigDir" `
+                        "-DPython3_EXECUTABLE=$pyFwd" `
+                        "-DCMAKE_INSTALL_PREFIX=$mdlPlugFwd"
+                } -FailureMessage "usd-mdl CMake configure failed.")
+                [void](Invoke-Native { cmake --build $mdlPlugBuild --config Release } -FailureMessage "usd-mdl CMake build failed.")
+                [void](Invoke-Native { cmake --install $mdlPlugBuild --config Release } -FailureMessage "usd-mdl source build failed.")
             }
         } else {
             Write-Host "[4/8] Downloading prebuilt OpenUSD 26.11 + MaterialX + usd-mdl SDK archive..." -ForegroundColor Yellow
@@ -344,30 +370,28 @@ try {
 
     $BuildDir = Join-Path $RepoRoot "native\build"
     $genArgs = if ($CMakeGenerator) { @("-G", $CMakeGenerator) } else { @() }
-    cmake -S (Join-Path $RepoRoot "native") -B $BuildDir @genArgs -A x64 `
-        "-DPython_EXECUTABLE=$PythonExe" `
-        "-DPython3_EXECUTABLE=$PythonExe" `
-        "-DTBB_DIR=$($OpenUsdDir.Replace('\', '/'))/lib/cmake/TBB" `
-        "-DMaterialX_DIR=$($OpenUsdDir.Replace('\', '/'))/lib/cmake/MaterialX" `
-        "-Dmdl_DIR=$($MdlSdkDir.Replace('\', '/'))/share/mdl" `
-        "-DUC_ENABLE_OPTIX=$OptixSwitch"
-    if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
+    [void](Invoke-Native {
+        cmake -S (Join-Path $RepoRoot "native") -B $BuildDir @genArgs -A x64 `
+            "-DPython_EXECUTABLE=$PythonExe" `
+            "-DPython3_EXECUTABLE=$PythonExe" `
+            "-DTBB_DIR=$($OpenUsdDir.Replace('\', '/'))/lib/cmake/TBB" `
+            "-DMaterialX_DIR=$($OpenUsdDir.Replace('\', '/'))/lib/cmake/MaterialX" `
+            "-Dmdl_DIR=$($MdlSdkDir.Replace('\', '/'))/share/mdl" `
+            "-DUC_ENABLE_OPTIX=$OptixSwitch"
+    } -FailureMessage "CMake configure failed.")
 
     Write-Host "[7/8] Building usd_composer_native (Release)..." -ForegroundColor Yellow
-    cmake --build $BuildDir --config Release -- /m:4 /nr:false /v:minimal
-    if ($LASTEXITCODE -ne 0) { throw "CMake Release build failed." }
+    [void](Invoke-Native { cmake --build $BuildDir --config Release -- /m:4 /nr:false /v:minimal } -FailureMessage "CMake Release build failed.")
 
     # ------------------------------------------------------------------
     # 7. Isolated Smoke Verification
     # ------------------------------------------------------------------
     if (-not $SkipTests) {
         Write-Host "[8/8] Running isolated smoke verification..." -ForegroundColor Yellow
-        & $PythonExe -s -B -X faulthandler -c "from pxr import Usd; import usd_composer.renderer.usd_composer_native as n; print('OpenUSD:', Usd.GetVersion(), Usd.__file__, 'OptiX:', n.has_optix_support(), 'MDL:', n.has_mdl_sdk(), 'MtlX:', n.mtlx_shadergen_available())"
-        if ($LASTEXITCODE -ne 0) { throw "Native import verification failed." }
+        [void](Invoke-Native { & $PythonExe -s -B -X faulthandler -c "from pxr import Usd; import usd_composer.renderer.usd_composer_native as n; print('OpenUSD:', Usd.GetVersion(), Usd.__file__, 'OptiX:', n.has_optix_support(), 'MDL:', n.has_mdl_sdk(), 'MtlX:', n.mtlx_shadergen_available())" } -FailureMessage "Native import verification failed.")
 
         if ((Test-Path -LiteralPath (Join-Path $CoreMdlDir "Base")) -and (Test-Path -LiteralPath (Join-Path $MdlSdkDir "include\mi\mdl_sdk.h"))) {
-            & $PythonExe -s -B -X faulthandler -m unittest tests.test_standalone_isolation -v
-            if ($LASTEXITCODE -ne 0) { throw "test_standalone_isolation failed." }
+            [void](Invoke-Native { & $PythonExe -s -B -X faulthandler -m unittest tests.test_standalone_isolation -v } -FailureMessage "test_standalone_isolation failed.")
         }
     } else {
         Write-Host "[8/8] Smoke tests skipped (-SkipTests)."
