@@ -1,5 +1,10 @@
 # USD Composer
 
+[![CI Quality & Tests](https://github.com/aZubiiidot/USD_Composer/actions/workflows/ci-quality-and-tests.yml/badge.svg)](https://github.com/aZubiiidot/USD_Composer/actions/workflows/ci-quality-and-tests.yml)
+[![SDK Release](https://img.shields.io/badge/SDK-sdk--openusd--26.11--win64-blue)](https://github.com/aZubiiidot/USD_Composer/releases/tag/sdk-openusd-26.11-win64)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
+![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6)
+
 **USD Composer** is a standalone, Houdini Solaris–inspired **OpenUSD (`0.26.11`)** procedural LOP node-graph editor, **3-kit Material Network** (`MaterialX` / `UsdPreviewSurface` / `NVIDIA MDL`), and dual-engine (**OpenGL 4.5 Core Deferred Lookdev** + **NVIDIA OptiX 9.1 RTX Path Tracer**) workstation for Windows.
 
 It runs as an isolated native desktop application built on **Python 3.11 / PySide6**, **C++20 / OpenMP / AVX2**, native **MaterialX `1.39.5` ShaderGen**, **NVIDIA `usd-mdl`**, and **NVIDIA MDL SDK `2026.0.2`** — with no external DCC or Houdini installation required.
@@ -46,7 +51,7 @@ It runs as an isolated native desktop application built on **Python 3.11 / PySid
 Sets up portable Python `3.11` under `runtime/python/`, installs `requirements.txt` (excluding `usd-core`), downloads the relocatable OpenUSD `26.11` + MaterialX + `usd-mdl` archive, NVIDIA MDL SDK `2026.0.2`, and Omni Core Materials `2.1.0`, generates `openusd_sdk.pth`, fetches `bc7enc_rdo` via CMake `FetchContent` if needed, detects OptiX, and builds `usd_composer_native`:
 
 ```powershell
-.\bootstrap_deps.ps1
+powershell -ExecutionPolicy Bypass -File .\bootstrap_deps.ps1
 ```
 
 Optional flags:
@@ -158,8 +163,9 @@ USD_Composer/
 │   ├── nodes/           # 33 @register_node Solaris LOP nodes
 │   ├── schemas/         # OpenUSD codeless schemas + usd-mdl integration
 │   ├── renderer/        # OpenGL 4.5 Deferred pipeline, shaders, OptiX 9.1 driver, DDS cache
-│   ├── ui/              # PySide6 WorkspaceManager, Node/Material editors, Viewport, Parameters, Timeline
-│   └── resources/       # DM Sans font (+ OFL.txt) and custom SVG/ICO icons (ui/resources/icons/)
+│   ├── ui/              # PySide6 WorkspaceManager, Editors, Viewport, Timeline & ui/resources/icons/ (192 SVGs + ICO)
+│   ├── resources/       # DM Sans font (+ OFL.txt)
+│   └── main.py          # Application entry point (isolated runtime + CoreProfile 4.5 launch)
 ├── native/              # C++20/AVX2/OpenMP, CUDA & OptiX kernels, MaterialX ShaderGen, MDL SDK host
 ├── patches/             # Upstream SDK patches (plugin_loader_distiller.patch)
 ├── assets/              # Lightweight test_*.usda + cornell_box.usd fixtures (demo assets gitignored)
@@ -182,7 +188,7 @@ USD_Composer/
 ## Current Limitations & Status
 
 - **Windows Only:** Viewport GPU acceleration currently uses WGL (`wglGetCurrentContext`) and Windows CUDA/OptiX interop (`HWND`/WGL). Linux EGL/GLX portability is planned for a future milestone.
-- **Prebuilt SDK Archive:** The default Option A URL in [`bootstrap_deps.ps1`](bootstrap_deps.ps1) targets the artifact produced by [`.github/workflows/build-sdk-release.yml`](.github/workflows/build-sdk-release.yml). Until that release tag is published on GitHub, use `.\bootstrap_deps.ps1 -FromSource` or supply your own local `third_party/` SDK directories.
+- **Prebuilt SDK Archive:** Option A in [`bootstrap_deps.ps1`](bootstrap_deps.ps1) downloads the published [`sdk-openusd-26.11-win64`](https://github.com/aZubiiidot/USD_Composer/releases/tag/sdk-openusd-26.11-win64) release archive (produced by [`.github/workflows/build-sdk-release.yml`](.github/workflows/build-sdk-release.yml)) with SHA-256 verification. Building locally from upstream sources remains available as an optional alternative via `-FromSource`.
 - **Optional RTX Path Tracer:** NVIDIA CUDA Toolkit `12.6+`, OptiX SDK `9.1.0`, and an RTX-capable driver (`>= R590`) must be installed locally by the user. Without them, USD Composer builds cleanly (`-DUC_ENABLE_OPTIX=OFF`) with the full OpenGL 4.5 Deferred lookdev engine.
 - **Intel `tbb12.dll` Alignment:** OpenUSD ships `tbb12.dll` (`2021.12.0`) while `pyoidn` ships `2023.1.0`. [`usd_composer/renderer/__init__.py`](usd_composer/renderer/__init__.py) registers OpenUSD DLL directories explicitly to prevent loader conflicts; avoid placing `pyoidn\oidn\bin` ahead of `OpenUSD-SDK\bin` on `PATH`.
 - **MaterialX Upstream Limitation:** `ND_geompropvalueuniform_filename` fails MDL SDK compilation (`cannot convert 'texture_2d' to 'string'`) due to an upstream MaterialX `1.39.5` `MaterialXGenMdl` codegen issue.
@@ -200,6 +206,6 @@ USD Composer is licensed under the **[Apache License 2.0](LICENSE)** (`Copyright
 | **MaterialX (`1.39.5`), `usd-mdl`, OIIO, Intel OIDN** | **Apache-2.0** | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) |
 | **NVIDIA MDL SDK (`2026.0.2`), Omni Core Materials (`2.1.0`), OCIO, nanobind, PyOpenGL, NumPy** | **BSD-3-Clause** | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) |
 | **`bc7enc_rdo`**, **`pyoidn`**, **Pillow** | **MIT / Unlicense / MIT-CMU** | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) |
-| **`PySide6` / `shiboken6` (`6.12.0`)** | **LGPL-3.0** | Dynamically installed via `pip` |
+| **`PySide6` / `shiboken6` (`>=6.6 / 6.12.x`)** | **LGPL-3.0** | Dynamically installed via `pip` |
 | **DM Sans Fonts** | **SIL OFL-1.1** | [`OFL.txt`](usd_composer/resources/fonts/OFL.txt) |
 | **NVIDIA OptiX SDK (`9.1.0`)** | **Proprietary NVIDIA EULA** | **Not redistributed** — user-installed prerequisite |

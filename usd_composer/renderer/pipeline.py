@@ -4,14 +4,17 @@ from __future__ import annotations
 from dataclasses import replace as _dc_replace
 import logging
 import os
+import sys
 import math
 import time
 import ctypes
 import struct
 from typing import Optional, List, Tuple, Dict, Set, Any
 import numpy as np
+os.environ.setdefault("PYOPENGL_ERROR_CHECKING", "0")
 import OpenGL
-OpenGL.ERROR_CHECKING = False
+if "OpenGL.GL" not in sys.modules and "OpenGL._configflags" not in sys.modules and OpenGL.ERROR_CHECKING:
+    OpenGL.ERROR_CHECKING = False
 from OpenGL import GL
 from pxr import Usd, UsdGeom, UsdShade, Gf, Sdf, UsdLux, UsdSkel
 

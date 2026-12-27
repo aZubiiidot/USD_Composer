@@ -2,6 +2,8 @@
 
 import os as _os
 
+_os.environ.setdefault("PYOPENGL_ERROR_CHECKING", "0")
+
 _THIS_DIR = _os.path.dirname(_os.path.abspath(__file__))
 _REPO_ROOT = _os.path.normpath(_os.path.join(_THIS_DIR, "..", ".."))
 for _dll_dir in (

@@ -272,8 +272,9 @@ try {
     if (Test-Path -LiteralPath (Join-Path $PxrSite "pxr")) {
         $SitePkgs = Join-Path $RuntimeDir "Lib\site-packages"
         New-Item -ItemType Directory -Path $SitePkgs -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $SitePkgs "openusd_sdk.pth") -Value $PxrSite -Encoding UTF8
-        Write-Host "      [OK] Wrote relocatable openusd_sdk.pth -> $PxrSite" -ForegroundColor Green
+        $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $SitePkgs "openusd_sdk.pth"), ($PxrSite.TrimEnd("`r", "`n") + "`r`n"), $Utf8NoBom)
+        Write-Host "      [OK] Wrote relocatable openusd_sdk.pth (UTF-8 no-BOM) -> $PxrSite" -ForegroundColor Green
     } else {
         Write-Warning "OpenUSD Python bindings not found at $PxrSite\pxr"
     }
@@ -295,7 +296,7 @@ try {
             if ($cfgRaw -notmatch 'TBB_DIR' -and $cfgRaw -match 'find_dependency\(TBB') {
                 $cfgRaw = $cfgRaw.Replace('find_dependency(TBB', 'if (NOT DEFINED TBB_DIR AND EXISTS "${PXR_CMAKE_DIR}/lib/cmake/TBB/TBBConfig.cmake")' + "`n        set(TBB_DIR " + '"${PXR_CMAKE_DIR}/lib/cmake/TBB")' + "`n    endif()`n    find_dependency(TBB")
             }
-            Set-Content -LiteralPath $pxrCfg -Value $cfgRaw -Encoding UTF8
+            [System.IO.File]::WriteAllText($pxrCfg, $cfgRaw, (New-Object System.Text.UTF8Encoding($false)))
         }
     }
     $pxrTargets = Join-Path $OpenUsdDir "cmake\pxrTargets.cmake"
@@ -304,7 +305,7 @@ try {
         $ptNew = [regex]::Replace($ptRaw, ';[A-Za-z]:[/\\][^";]*(?i:include[^";]*)', { param($m) ';${Python3_INCLUDE_DIRS}' })
         $ptNew = [regex]::Replace($ptNew, 'INTERFACE_SYSTEM_INCLUDE_DIRECTORIES\s+"[A-Za-z]:[/\\][^"]+"', { param($m) 'INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${Python3_INCLUDE_DIRS}"' })
         if ($ptNew -ne $ptRaw) {
-            Set-Content -LiteralPath $pxrTargets -Value $ptNew -Encoding UTF8
+            [System.IO.File]::WriteAllText($pxrTargets, $ptNew, (New-Object System.Text.UTF8Encoding($false)))
         }
     }
 
@@ -328,16 +329,20 @@ try {
     if (-not $NoCoreMdl) {
         if (-not (Test-Path -LiteralPath (Join-Path $CoreMdlDir "Base"))) {
             Write-Host "      Downloading NVIDIA Omni Core Materials v2.1.0 (use -NoCoreMdl to skip)..." -ForegroundColor Yellow
-            $cmZip = Join-Path $TmpDlDir "omni-core-materials.zip"
-            Get-DownloadFile -Url $CoreMdlUrl -OutFile $cmZip
-            $cmExtract = Join-Path $TmpDlDir "core_mdl_extract"
-            Expand-Archive -LiteralPath $cmZip -DestinationPath $cmExtract -Force
-            $srcSub = Get-ChildItem -Path $cmExtract -Directory | Select-Object -First 1
-            if ($null -ne $srcSub) {
-                $targetSrc = Join-Path $srcSub.FullName "mdl\core"
-                if (-not (Test-Path -LiteralPath $targetSrc)) { $targetSrc = $srcSub.FullName }
-                New-Item -ItemType Directory -Path $CoreMdlDir -Force | Out-Null
-                Copy-Item -Path (Join-Path $targetSrc "*") -Destination $CoreMdlDir -Recurse -Force
+            try {
+                $cmZip = Join-Path $TmpDlDir "omni-core-materials.zip"
+                Get-DownloadFile -Url $CoreMdlUrl -OutFile $cmZip
+                $cmExtract = Join-Path $TmpDlDir "core_mdl_extract"
+                Expand-Archive -LiteralPath $cmZip -DestinationPath $cmExtract -Force
+                $srcSub = Get-ChildItem -Path $cmExtract -Directory | Select-Object -First 1
+                if ($null -ne $srcSub) {
+                    $targetSrc = Join-Path $srcSub.FullName "mdl\core"
+                    if (-not (Test-Path -LiteralPath $targetSrc)) { $targetSrc = $srcSub.FullName }
+                    New-Item -ItemType Directory -Path $CoreMdlDir -Force | Out-Null
+                    Copy-Item -Path (Join-Path $targetSrc "*") -Destination $CoreMdlDir -Recurse -Force
+                }
+            } catch {
+                Write-Warning "Failed to download optional NVIDIA Omni Core Materials from $CoreMdlUrl ($($_.Exception.Message)). Continuing without third_party\mdl\core\; built-in MaterialX, UsdPreviewSurface, and custom MDL shaders still work, or populate $CoreMdlDir manually."
             }
         } else {
             Write-Host "      [OK] Found Omni Core Materials: $CoreMdlDir" -ForegroundColor Green
@@ -388,6 +393,17 @@ try {
     # ------------------------------------------------------------------
     if (-not $SkipTests) {
         Write-Host "[8/8] Running isolated smoke verification..." -ForegroundColor Yellow
+        $SmokeDllDirs = @(
+            (Join-Path $OpenUsdDir "bin"),
+            (Join-Path $OpenUsdDir "lib"),
+            (Join-Path $UsdMdlDir "lib"),
+            (Join-Path $UsdMdlDir "plugin\usd"),
+            (Join-Path $MdlSdkDir "bin"),
+            (Join-Path $MdlSdkDir "lib")
+        ) | Where-Object { Test-Path -LiteralPath $_ }
+        if ($SmokeDllDirs.Count -gt 0) {
+            $env:PATH = (($SmokeDllDirs -join ';') + ';' + $env:PATH)
+        }
         [void](Invoke-Native { & $PythonExe -s -B -X faulthandler -c "from pxr import Usd; import usd_composer.renderer.usd_composer_native as n; print('OpenUSD:', Usd.GetVersion(), Usd.__file__, 'OptiX:', n.has_optix_support(), 'MDL:', n.has_mdl_sdk(), 'MtlX:', n.mtlx_shadergen_available())" } -FailureMessage "Native import verification failed.")
 
         if ((Test-Path -LiteralPath (Join-Path $CoreMdlDir "Base")) -and (Test-Path -LiteralPath (Join-Path $MdlSdkDir "include\mi\mdl_sdk.h"))) {
