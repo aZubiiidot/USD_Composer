@@ -5889,6 +5889,65 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             is_prim_selected=is_prim_selected,
         )
 
+        # Draw GeomModelAPI wireframe modes ('bounds' and 'origin') via Core VAO
+        if self.show_meshes and self.draw_mode_wire_batches and self.wire_shader.is_valid:
+            GL.glEnable(GL.GL_DEPTH_TEST)
+            if not self._overlay_wire_vao:
+                self._overlay_wire_vao = int(GL.glGenVertexArrays(1))
+                self._overlay_wire_vbo = int(GL.glGenBuffers(1))
+                GL.glBindVertexArray(self._overlay_wire_vao)
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._overlay_wire_vbo)
+                GL.glEnableVertexAttribArray(0)
+                GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
+            else:
+                GL.glBindVertexArray(self._overlay_wire_vao)
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._overlay_wire_vbo)
+
+            vp_w, vp_h = max(1, int(viewport_width)), max(1, int(viewport_height))
+            for dw in self.draw_mode_wire_batches:
+                if dw.purpose not in self.active_purposes or self._is_prim_locally_muted(dw.prim_path):
+                    continue
+                if not is_aabb_in_frustum(frustum_planes, dw.world_bbox_min, dw.world_bbox_max):
+                    continue
+                is_selected = bool(self.show_selection_highlight and is_prim_selected(dw.prim_path))
+                lw = 2.2 if is_selected else 1.5
+                use_thick = bool(self.thick_line_shader.is_valid)
+                sh = self.thick_line_shader if use_thick else self.wire_shader
+                GL.glUseProgram(sh.program)
+                GL.glUniformMatrix4fv(sh.loc_view, 1, GL.GL_FALSE, view_arr)
+                GL.glUniformMatrix4fv(sh.loc_proj, 1, GL.GL_FALSE, proj_arr)
+                GL.glUniform1i(sh.loc_use_instancing, 0)
+                GL.glUniformMatrix4fv(sh.loc_model, 1, GL.GL_FALSE, dw.transform_matrix.astype(np.float32).flatten())
+                if use_thick:
+                    GL.glUniform1f(sh.loc_depth_bias, 0.0)
+                    GL.glUniform2f(sh.loc_viewport_size, float(vp_w), float(vp_h))
+                    GL.glUniform1f(sh.loc_line_width, lw)
+                for seg_verts, seg_col in dw.segments:
+                    if seg_verts is None or len(seg_verts) == 0:
+                        continue
+                    col = (1.0, 0.68, 0.15) if is_selected else seg_col
+                    if use_thick:
+                        GL.glUniform4f(sh.loc_color, col[0], col[1], col[2], 1.0)
+                    else:
+                        GL.glUniform3f(sh.loc_color, *col)
+                    v_arr = np.ascontiguousarray(seg_verts, dtype=np.float32)
+                    GL.glBufferData(GL.GL_ARRAY_BUFFER, v_arr.nbytes, v_arr, GL.GL_STREAM_DRAW)
+                    GL.glDrawArrays(GL.GL_LINES, 0, len(v_arr))
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+            GL.glBindVertexArray(0)
+            GL.glUseProgram(0)
+
+        # 4. Crisp Screen-Space Selection Silhouette Outline
+        if self.show_selection_highlight and selected_set and (is_shaded or draw_mode == "Points"):
+            self.render_selection_outline(
+                view_mat,
+                proj_mat,
+                selected_prim_path,
+                viewport_width,
+                viewport_height,
+                target_fbo=target_fbo,
+            )
+
     def _draw_scene_bboxes(
         self,
         selected_set: Set[str],
@@ -5975,65 +6034,6 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         view_arr = np.array(view_mat, dtype=np.float32).flatten()
         proj_arr = np.array(proj_mat, dtype=np.float32).flatten()
         self._draw_scene_bboxes(selected_set, _is_sel, proj_arr, view_arr)
-
-        # Draw GeomModelAPI wireframe modes ('bounds' and 'origin') via Core VAO
-        if self.show_meshes and self.draw_mode_wire_batches and self.wire_shader.is_valid:
-            GL.glEnable(GL.GL_DEPTH_TEST)
-            if not self._overlay_wire_vao:
-                self._overlay_wire_vao = int(GL.glGenVertexArrays(1))
-                self._overlay_wire_vbo = int(GL.glGenBuffers(1))
-                GL.glBindVertexArray(self._overlay_wire_vao)
-                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._overlay_wire_vbo)
-                GL.glEnableVertexAttribArray(0)
-                GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
-            else:
-                GL.glBindVertexArray(self._overlay_wire_vao)
-                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._overlay_wire_vbo)
-
-            vp_w, vp_h = max(1, int(viewport_width)), max(1, int(viewport_height))
-            for dw in self.draw_mode_wire_batches:
-                if dw.purpose not in self.active_purposes or self._is_prim_locally_muted(dw.prim_path):
-                    continue
-                if not is_aabb_in_frustum(frustum_planes, dw.world_bbox_min, dw.world_bbox_max):
-                    continue
-                is_selected = bool(self.show_selection_highlight and is_prim_selected(dw.prim_path))
-                lw = 2.2 if is_selected else 1.5
-                use_thick = bool(self.thick_line_shader.is_valid)
-                sh = self.thick_line_shader if use_thick else self.wire_shader
-                GL.glUseProgram(sh.program)
-                GL.glUniformMatrix4fv(sh.loc_view, 1, GL.GL_FALSE, view_arr)
-                GL.glUniformMatrix4fv(sh.loc_proj, 1, GL.GL_FALSE, proj_arr)
-                GL.glUniform1i(sh.loc_use_instancing, 0)
-                GL.glUniformMatrix4fv(sh.loc_model, 1, GL.GL_FALSE, dw.transform_matrix.astype(np.float32).flatten())
-                if use_thick:
-                    GL.glUniform1f(sh.loc_depth_bias, 0.0)
-                    GL.glUniform2f(sh.loc_viewport_size, float(vp_w), float(vp_h))
-                    GL.glUniform1f(sh.loc_line_width, lw)
-                for seg_verts, seg_col in dw.segments:
-                    if seg_verts is None or len(seg_verts) == 0:
-                        continue
-                    col = (1.0, 0.68, 0.15) if is_selected else seg_col
-                    if use_thick:
-                        GL.glUniform4f(sh.loc_color, col[0], col[1], col[2], 1.0)
-                    else:
-                        GL.glUniform3f(sh.loc_color, *col)
-                    v_arr = np.ascontiguousarray(seg_verts, dtype=np.float32)
-                    GL.glBufferData(GL.GL_ARRAY_BUFFER, v_arr.nbytes, v_arr, GL.GL_STREAM_DRAW)
-                    GL.glDrawArrays(GL.GL_LINES, 0, len(v_arr))
-            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
-            GL.glBindVertexArray(0)
-            GL.glUseProgram(0)
-
-        # 4. Crisp Screen-Space Selection Silhouette Outline
-        if self.show_selection_highlight and selected_set and (is_shaded or draw_mode == "Points"):
-            self.render_selection_outline(
-                view_mat,
-                proj_mat,
-                selected_prim_path,
-                viewport_width,
-                viewport_height,
-                target_fbo=target_fbo,
-            )
 
     def _draw_light_batches_wireframe(
         self,
