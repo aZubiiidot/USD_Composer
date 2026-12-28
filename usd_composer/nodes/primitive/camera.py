@@ -17,7 +17,7 @@ from usd_composer.core.xform_utils import build_houdini_transform_matrix
 class CameraNode(BaseNode):
     node_type = "camera"
     nice_name = "Camera"
-    category = "Lights & Cameras"
+    category = "Cameras"
     description = "Defines a UsdGeom.Camera primitive with optical, resolution, clipping, and transform properties."
     supports_transform_gizmo = True
 

@@ -300,6 +300,12 @@ class NodeItem(QGraphicsItem):
         # Do not include the right-hand text so box-selection doesn't select the node by its name
         return QRectF(-25, -20, self.WIDTH + 50, self.HEIGHT + 40)
 
+    def shape(self) -> QPainterPath:
+        """Tight capsule hitbox so boundingRect margins never shield nearby wire ends."""
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0.0, 0.0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
+        return path
+
     def hoverEnterEvent(self, event: QGraphicsSceneHoverEvent):
         self._node_hovered = True
         self._check_flag_hover(event.pos())

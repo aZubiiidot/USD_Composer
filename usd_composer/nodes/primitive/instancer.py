@@ -21,7 +21,7 @@ from usd_composer.nodes.base import (
 class InstancerNode(BaseNode):
     node_type = "instancer"
     nice_name = "Instancer"
-    category = "Primitive"
+    category = "Primitives"
     description = "Creates a UsdGeom.PointInstancer scattering prototype primitives in Grid, Circle, or Random patterns."
 
     def _init_parameters(self):

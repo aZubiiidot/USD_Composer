@@ -1,30 +1,35 @@
 """
-Houdini-style TAB search menu popup for adding nodes in the Node Editor.
+Unified Houdini-style TAB & right-click categorized search menu for Stage LOP nodes.
 """
 
-from PySide6.QtWidgets import (
-    QWidget,
-    QVBoxLayout,
-    QLineEdit,
-    QListWidget,
-    QListWidgetItem,
-)
-from PySide6.QtCore import Qt, Signal, QPointF, QSize
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
+from PySide6.QtCore import QPointF, QSize, Qt, Signal
+from PySide6.QtWidgets import QListWidgetItem
+
 from usd_composer.nodes.base import NodeRegistry
 from usd_composer.ui.icon_manager import IconManager
+from usd_composer.ui.node_editor.tab_menu_base import CategorizedTabMenuBase
 
 
-class TabMenu(QWidget):
+class TabMenu(CategorizedTabMenuBase):
     node_chosen = Signal(str, QPointF)
 
-    def __init__(self, parent=None):
-        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+    def __init__(self, parent=None) -> None:
+        super().__init__(
+            parent,
+            placeholder="Search node (TAB)...",
+            cat_width=94,
+            show_header=False,
+        )
         self.target_scene_pos: QPointF = QPointF(0, 0)
-        self.setFixedSize(240, 280)
-        self._is_emitting = False
+        self._is_emitting: bool = False
+        self.setFixedSize(260, 286)
 
         self.setStyleSheet("""
-            QWidget {
+            QFrame {
                 background-color: #1e1e1e;
                 border: 1px solid #3c3c3c;
                 border-radius: 4px;
@@ -50,9 +55,9 @@ class TabMenu(QWidget):
             }
             QListWidget::item {
                 height: 19px;
-                padding: 0px 5px;
+                padding: 0px 4px;
                 color: #cfcfcf;
-                font-size: 8.5pt;
+                font-size: 8pt;
                 border-bottom: 1px solid #1f1f1f;
             }
             QListWidget::item:hover {
@@ -85,39 +90,90 @@ class TabMenu(QWidget):
                 background: none;
             }
         """)
+        self.cat_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.cat_items_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(4)
-
-        self.search_edit = QLineEdit(self)
-        self.search_edit.setPlaceholderText("Search node (TAB)...")
-        self.search_edit.textChanged.connect(self._filter_nodes)
-        self.search_edit.returnPressed.connect(self._on_enter_pressed)
-        layout.addWidget(self.search_edit)
-
-        self.list_widget = QListWidget(self)
-        self.list_widget.setIconSize(QSize(16, 16))
-        self.list_widget.itemClicked.connect(self._on_item_clicked)
-        self.list_widget.itemDoubleClicked.connect(self._on_item_clicked)
-        layout.addWidget(self.list_widget)
-
+        self._by_cat: Dict[str, List[object]] = {}
         self._populate()
 
-    def _populate(self):
-        self.list_widget.clear()
+    def _populate(self) -> None:
+        self._by_cat.clear()
         nodes = NodeRegistry.get_all()
-        sorted_nodes = sorted(nodes.values(), key=lambda n: (n.category, getattr(n, "nice_name", n.node_type)))
-        for node_cls in sorted_nodes:
+        for node_cls in nodes.values():
+            cat = getattr(node_cls, "category", "") or "Other"
+            self._by_cat.setdefault(cat, []).append(node_cls)
+
+        self.cat_list.clear()
+        for cat in sorted(self._by_cat.keys()):
+            it = QListWidgetItem(cat)
+            it.setData(Qt.UserRole, cat)
+            it.setSizeHint(QSize(0, 20))
+            self.cat_list.addItem(it)
+
+        self._populate_flat_list("")
+        self.mode_stack.setCurrentIndex(0)
+        if self.cat_list.count() > 0:
+            self.cat_list.setCurrentRow(0)
+
+    def _on_category_changed(self, current: Optional[QListWidgetItem], _prev) -> None:
+        self.cat_items_list.clear()
+        if current is None:
+            return
+        cat = current.data(Qt.UserRole)
+        node_list = sorted(
+            self._by_cat.get(cat, ()),
+            key=lambda n: getattr(n, "nice_name", n.node_type),
+        )
+        for node_cls in node_list:
             label = getattr(node_cls, "nice_name", node_cls.node_type)
-            item = QListWidgetItem(f"{label}  [{node_cls.category}]")
+            it = QListWidgetItem(label)
+            it.setData(Qt.UserRole, node_cls.node_type)
+            desc = getattr(node_cls, "description", "")
+            if desc:
+                it.setToolTip(f"{label}\n{desc}")
+            it.setIcon(
+                IconManager.get_node_icon(
+                    node_cls.node_type,
+                    size=16,
+                    icon_name=getattr(node_cls, "icon_name", None),
+                    category=getattr(node_cls, "category", ""),
+                )
+            )
+            it.setSizeHint(QSize(0, 20))
+            self.cat_items_list.addItem(it)
+        if self.cat_items_list.count() > 0:
+            self.cat_items_list.setCurrentRow(0)
+
+    def _populate_flat_list(self, query: str) -> None:
+        q = (query or "").strip().lower()
+        self.list_widget.clear()
+
+        scored: List[Tuple[int, str, str, object]] = []
+        for node_cls in NodeRegistry.get_all().values():
+            label = getattr(node_cls, "nice_name", node_cls.node_type)
+            cat = getattr(node_cls, "category", "") or ""
+            ntype = node_cls.node_type
+            lbl_l = label.lower()
+            cat_l = cat.lower()
+            ntype_l = ntype.lower()
+
+            if not q or lbl_l.startswith(q):
+                scored.append((0, cat, label, node_cls))
+            elif q in lbl_l:
+                scored.append((1, cat, label, node_cls))
+            elif q in cat_l or q in ntype_l:
+                scored.append((2, cat, label, node_cls))
+
+        scored.sort(key=lambda x: (x[0], x[2], x[1]) if q else (x[1], x[2]))
+        for _, cat, label, node_cls in scored:
+            item = QListWidgetItem(f"{label}  [{cat}]" if cat else label)
             item.setData(Qt.UserRole, node_cls.node_type)
             item.setIcon(
                 IconManager.get_node_icon(
                     node_cls.node_type,
                     size=16,
                     icon_name=getattr(node_cls, "icon_name", None),
-                    category=getattr(node_cls, "category", ""),
+                    category=cat,
                 )
             )
             item.setSizeHint(QSize(0, 20))
@@ -126,67 +182,27 @@ class TabMenu(QWidget):
         if self.list_widget.count() > 0:
             self.list_widget.setCurrentRow(0)
 
-    def _filter_nodes(self, query: str):
-        query = query.strip().lower()
-        self.list_widget.setUpdatesEnabled(False)
-        try:
-            first_visible = -1
-            for i in range(self.list_widget.count()):
-                item = self.list_widget.item(i)
-                hidden = query not in item.text().lower()
-                item.setHidden(hidden)
-                if not hidden and first_visible == -1:
-                    first_visible = i
-
-            if first_visible != -1:
-                self.list_widget.setCurrentRow(first_visible)
-        finally:
-            self.list_widget.setUpdatesEnabled(True)
-
-    def popup_at(self, global_pos, scene_pos: QPointF):
+    def popup_at(self, global_pos, scene_pos: QPointF) -> None:
         self._is_emitting = False
         self.target_scene_pos = scene_pos
+        self._populate()
+        self.search_edit.blockSignals(True)
         self.search_edit.clear()
-        self._filter_nodes("")
-        self.move(global_pos)
+        self.search_edit.blockSignals(False)
+        self.mode_stack.setCurrentIndex(0)
+        if self.cat_list.count() > 0:
+            self.cat_list.setCurrentRow(0)
+        self.move(self._clamp_to_screen(global_pos))
         self.show()
         self.raise_()
         self.activateWindow()
         self.search_edit.setFocus()
 
-    def _on_enter_pressed(self):
-        if self._is_emitting:
-            return
-        item = self.list_widget.currentItem()
-        if item and not item.isHidden():
-            self._select_and_emit(item)
-
-    def _on_item_clicked(self, item: QListWidgetItem):
-        if self._is_emitting:
-            return
-        if item:
-            self._select_and_emit(item)
-
-    def _select_and_emit(self, item: QListWidgetItem):
-        if self._is_emitting:
+    def _on_item_activated(self, item: QListWidgetItem) -> None:
+        if self._is_emitting or item is None:
             return
         self._is_emitting = True
         node_type = item.data(Qt.UserRole)
         self.close()
         if node_type:
-            self.node_chosen.emit(node_type, self.target_scene_pos)
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Escape:
-            self.close()
-            event.accept()
-            return
-        elif event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self._on_enter_pressed()
-            event.accept()
-            return
-        elif event.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown):
-            self.list_widget.keyPressEvent(event)
-            event.accept()
-            return
-        super().keyPressEvent(event)
+            self.node_chosen.emit(str(node_type), self.target_scene_pos)

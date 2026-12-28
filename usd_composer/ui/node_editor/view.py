@@ -8,7 +8,6 @@ import uuid
 from typing import Optional, Dict, Any, List, Set
 from PySide6.QtWidgets import (
     QGraphicsView,
-    QMenu,
     QGraphicsPathItem,
     QGraphicsItem,
     QGraphicsProxyWidget,
@@ -135,37 +134,30 @@ class NodeView(QGraphicsView):
                 return True
         return super().event(event)
 
+    @staticmethod
+    def _resolve_node_item(item: Optional[QGraphicsItem]) -> Optional[NodeItem]:
+        cur = item
+        while cur is not None and not isinstance(cur, NodeItem):
+            cur = cur.parentItem()
+        return cur
+
     def show_tab_menu(self):
-        cursor_pos = self.mapFromGlobal(self.cursor().pos())
-        scene_pos = self.mapToScene(cursor_pos)
-        self.tab_menu.popup_at(self.cursor().pos(), scene_pos)
+        global_pos = self.cursor().pos()
+        view_pos = self.viewport().mapFromGlobal(global_pos)
+        if not self.viewport().rect().contains(view_pos):
+            view_pos = self.viewport().rect().center()
+            global_pos = self.viewport().mapToGlobal(view_pos)
+        scene_pos = self.mapToScene(view_pos)
+        self.tab_menu.popup_at(global_pos, scene_pos)
 
     def contextMenuEvent(self, event: QContextMenuEvent):
-        """Right-click opens a context menu with Tab search or node categories."""
-        item = self.itemAt(event.pos())
-        if isinstance(item, NodeItem):
+        """Right-click on empty canvas opens the unified categorized + search TAB menu."""
+        if self._resolve_node_item(self.itemAt(event.pos())) is not None:
             super().contextMenuEvent(event)
             return
 
-        menu = QMenu(self)
-        tab_act = menu.addAction("Add Node (TAB)...")
-        tab_act.triggered.connect(self.show_tab_menu)
-        menu.addSeparator()
-
-        # Categorized submenus
-        nodes_by_cat = {}
-        for n_type, n_cls in NodeRegistry.get_all().items():
-            nodes_by_cat.setdefault(n_cls.category, []).append((n_type, n_cls))
-
         scene_pos = self.mapToScene(event.pos())
-        for cat, n_list in sorted(nodes_by_cat.items()):
-            sub = menu.addMenu(cat)
-            for n_type, n_cls in sorted(n_list, key=lambda x: getattr(x[1], "nice_name", x[0])):
-                label = getattr(n_cls, "nice_name", n_type)
-                act = sub.addAction(label)
-                act.triggered.connect(lambda checked=False, t=n_type, p=scene_pos: self._start_ghost_placement(t, p))
-
-        menu.exec(event.globalPos())
+        self.tab_menu.popup_at(event.globalPos(), scene_pos)
 
     def _on_selection_changed(self):
         if getattr(self, "_is_rubberband_active", False):
@@ -588,7 +580,7 @@ class NodeView(QGraphicsView):
 
         # 3. Alt + LMB click on a NodeItem: start Alt+Drag clone mode
         item = self.itemAt(event.pos())
-        node_item = item if isinstance(item, NodeItem) else (item.parentItem() if item and isinstance(item.parentItem(), NodeItem) else None)
+        node_item = self._resolve_node_item(item)
 
         if event.button() == Qt.LeftButton and (event.modifiers() == Qt.AltModifier) and node_item:
             nid = node_item.node.id
@@ -626,6 +618,9 @@ class NodeView(QGraphicsView):
                     self._pending_item_offset = scene_pos - item.pos()
                     self._pending_unselected_start = (item.node.pos_x, item.node.pos_y)
                     self._pending_unselected_moved = False
+                    self.node_scene.clear_drop_preview()
+                    self.node_scene._shake_samples.clear()
+                    self.node_scene._just_shook_node_id = None
                     event.accept()
                     return
 
@@ -635,7 +630,17 @@ class NodeView(QGraphicsView):
                     self._selection_order.remove(nid)
                 self._selection_order.append(nid)
 
-            if self.itemAt(event.pos()) is None:
+            if node_item is None and (
+                isinstance(item, ConnectionItem)
+                or (item is None and self.node_scene._find_connection_near_point(scene_pos, max_distance=14.0) is not None)
+                or (
+                    item is not None
+                    and item.__class__.__name__ == "SocketItem"
+                )
+            ):
+                self.setDragMode(QGraphicsView.NoDrag)
+                self._is_rubberband_active = False
+            elif item is None:
                 self._is_rubberband_active = True
             self._nodes_drag_start = {
                 ni.node: (ni.node.pos_x, ni.node.pos_y)
@@ -683,8 +688,12 @@ class NodeView(QGraphicsView):
             if (event.pos() - self._pending_press_pos).manhattanLength() >= 4:
                 self._pending_unselected_moved = True
             if self._pending_unselected_moved:
-                self._pending_unselected_node.setPos(scene_pos - self._pending_item_offset)
-                self.node_scene.update_wires_for_node(self._pending_unselected_node.node.id)
+                ni = self._pending_unselected_node
+                ni.setPos(scene_pos - self._pending_item_offset)
+                self.node_scene.update_wires_for_node(ni.node.id)
+                center = ni.scenePos() + QPointF(ni.WIDTH * 0.5, ni.HEIGHT * 0.5)
+                self.node_scene.update_drop_on_wire_preview(ni, center)
+                self.node_scene._check_shake_gesture(ni, scene_pos)
             event.accept()
             return
 
@@ -742,11 +751,31 @@ class NodeView(QGraphicsView):
             self._pending_unselected_node = None
             self._pending_unselected_moved = False
 
+            has_drop = bool(
+                moved
+                and self.node_scene.active_drop_target_connection
+                and self.node_scene.active_drop_candidate_node is ni
+                and ni.node.id != getattr(self.node_scene, "_just_shook_node_id", None)
+            )
             if moved:
                 cur_pos = (ni.node.pos_x, ni.node.pos_y)
-                if self.undo_stack and (abs(cur_pos[0] - old_pos[0]) > 1.0 or abs(cur_pos[1] - old_pos[1]) > 1.0):
-                    self.undo_stack.push(MoveNodesCommand([(ni.node, old_pos, cur_pos)], self.node_scene))
-            else:
+                did_move = abs(cur_pos[0] - old_pos[0]) > 1.0 or abs(cur_pos[1] - old_pos[1]) > 1.0
+                if self.undo_stack:
+                    if has_drop and did_move:
+                        self.undo_stack.beginMacro("Move and Insert Node")
+                        self.undo_stack.push(MoveNodesCommand([(ni.node, old_pos, cur_pos)], self.node_scene))
+                        self.node_scene.commit_drop_on_wire()
+                        self.undo_stack.endMacro()
+                    elif has_drop:
+                        self.node_scene.commit_drop_on_wire()
+                    elif did_move:
+                        self.undo_stack.push(MoveNodesCommand([(ni.node, old_pos, cur_pos)], self.node_scene))
+                elif has_drop:
+                    self.node_scene.commit_drop_on_wire()
+            self.node_scene.clear_drop_preview()
+            self.node_scene._shake_samples.clear()
+            self.node_scene._just_shook_node_id = None
+            if not moved:
                 # Direct click -> select cleanly once and notify ParameterPanel
                 self.node_scene.blockSignals(True)
                 self.node_scene.clearSelection()
@@ -771,6 +800,9 @@ class NodeView(QGraphicsView):
             return
 
         super().mouseReleaseEvent(event)
+
+        if self.dragMode() != QGraphicsView.RubberBandDrag:
+            self.setDragMode(QGraphicsView.RubberBandDrag)
 
         if event.button() == Qt.LeftButton and getattr(self, "_is_rubberband_active", False):
             self._is_rubberband_active = False

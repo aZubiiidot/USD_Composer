@@ -6,18 +6,15 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent
 from PySide6.QtWidgets import (
     QFrame,
-    QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QStackedLayout,
     QVBoxLayout,
-    QWidget,
 )
 
 from usd_composer.core.material_network import (
@@ -27,9 +24,10 @@ from usd_composer.core.material_network import (
 )
 from usd_composer.ui.icon_manager import IconManager
 from usd_composer.ui.material_network.port_item import get_port_color
+from usd_composer.ui.node_editor.tab_menu_base import CategorizedTabMenuBase
 
 
-class MaterialTabMenu(QFrame):
+class MaterialTabMenu(CategorizedTabMenuBase):
     """
     Unified Tab & Right-Click creation menu:
     - Default view: Categorized Houdini-style 2-pane browser (Categories -> Nodes).
@@ -40,7 +38,13 @@ class MaterialTabMenu(QFrame):
     item_chosen = Signal(str)  # builder_type OR spec_id
 
     def __init__(self, parent=None) -> None:
-        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+        super().__init__(
+            parent,
+            placeholder="Type to filter...",
+            cat_width=155,
+            show_header=True,
+            header_text="Create Node",
+        )
         self.setFixedSize(410, 320)
         self.setStyleSheet("""
             QFrame {
@@ -80,63 +84,12 @@ class MaterialTabMenu(QFrame):
                 color: #ffffff;
             }
         """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(4)
-
-        self.header_lbl = QLabel("Create Node", self)
-        self.header_lbl.setStyleSheet("color: #9e9e9e; font-size: 7.5pt; font-weight: bold; border: none;")
-        layout.addWidget(self.header_lbl)
-
-        self.search_edit = QLineEdit(self)
-        self.search_edit.setPlaceholderText("Type to filter...")
-        self.search_edit.textChanged.connect(self._on_search_changed)
-        layout.addWidget(self.search_edit)
-
-        self.mode_host = QWidget(self)
-        self.mode_stack = QStackedLayout(self.mode_host)
-        self.mode_stack.setContentsMargins(0, 0, 0, 0)
-
-        # Page 0: Categorized 2-column browser
-        cat_page = QWidget(self.mode_host)
-        cat_row = QHBoxLayout(cat_page)
-        cat_row.setContentsMargins(0, 0, 0, 0)
-        cat_row.setSpacing(4)
-
-        self.cat_list = QListWidget(cat_page)
-        self.cat_list.setMouseTracking(True)
-        self.cat_list.setFixedWidth(155)
-        self.cat_list.setIconSize(QSize(16, 16))
-        self.cat_list.currentItemChanged.connect(self._on_category_changed)
-        self.cat_list.itemEntered.connect(lambda it: self.cat_list.setCurrentItem(it))
-        cat_row.addWidget(self.cat_list)
-
-        self.cat_items_list = QListWidget(cat_page)
-        self.cat_items_list.setIconSize(QSize(16, 16))
-        self.cat_items_list.itemClicked.connect(self._on_item_activated)
-        self.cat_items_list.itemActivated.connect(self._on_item_activated)
-        cat_row.addWidget(self.cat_items_list, 1)
-
-        self.mode_stack.addWidget(cat_page)
-
-        # Page 1: Flat filtered search list
-        self.list_widget = QListWidget(self.mode_host)
-        self.list_widget.setIconSize(QSize(16, 16))
-        self.list_widget.itemActivated.connect(self._on_item_activated)
-        self.list_widget.itemClicked.connect(self._on_item_activated)
-        self.mode_stack.addWidget(self.list_widget)
-
-        layout.addWidget(self.mode_host, 1)
-
         self._entries: List[Tuple[str, str, str, str]] = []  # (id, label, category, color_hex)
         self._by_cat: Dict[str, List[Tuple[str, str, str]]] = {}
-        self.search_edit.installEventFilter(self)
-        self.cat_list.installEventFilter(self)
-        self.cat_items_list.installEventFilter(self)
 
     def open_for_builders(self, global_pos) -> None:
-        self.header_lbl.setText("Builders (Type to filter)")
+        if self.header_lbl is not None:
+            self.header_lbl.setText("Builders (Type to filter)")
         self._entries = [
             (btype, label, "Builders", color)
             for btype, (label, color) in BUILDER_TYPE_META.items()
@@ -145,7 +98,8 @@ class MaterialTabMenu(QFrame):
 
     def open_for_kit(self, kit: str, global_pos) -> None:
         nice_kit = BUILDER_TYPE_META.get(kit, (kit, "#e57e25"))[0]
-        self.header_lbl.setText(f"{nice_kit} Nodes (Type to filter)")
+        if self.header_lbl is not None:
+            self.header_lbl.setText(f"{nice_kit} Nodes (Type to filter)")
         specs = MaterialKitRegistry.get_instance().get_specs_for_kit(kit)
         self._entries = sorted(
             [(s.spec_id, s.label, s.category, "") for s in specs],
@@ -174,7 +128,7 @@ class MaterialTabMenu(QFrame):
         if self.cat_list.count() > 0:
             self.cat_list.setCurrentRow(0)
 
-        self.move(global_pos)
+        self.move(self._clamp_to_screen(global_pos))
         self.show()
         self.raise_()
         self.activateWindow()
@@ -197,14 +151,6 @@ class MaterialTabMenu(QFrame):
             self.cat_items_list.addItem(it)
         if self.cat_items_list.count() > 0:
             self.cat_items_list.setCurrentRow(0)
-
-    def _on_search_changed(self, query: str) -> None:
-        q = (query or "").strip()
-        if not q:
-            self.mode_stack.setCurrentIndex(0)
-            return
-        self.mode_stack.setCurrentIndex(1)
-        self._populate_flat_list(q)
 
     def _populate_flat_list(self, query: str) -> None:
         q = (query or "").strip().lower()
@@ -243,41 +189,6 @@ class MaterialTabMenu(QFrame):
         if eid:
             self.hide()
             self.item_chosen.emit(str(eid))
-
-    def eventFilter(self, watched, event) -> bool:
-        if isinstance(event, QKeyEvent) and event.type() == QKeyEvent.KeyPress:
-            key = event.key()
-            in_search_mode = self.mode_stack.currentIndex() == 1
-            if key == Qt.Key_Escape:
-                self.hide()
-                return True
-            if key == Qt.Key_Down:
-                target = self.list_widget if in_search_mode else self.cat_items_list
-                if target.count() > 0:
-                    target.setCurrentRow(min(target.count() - 1, target.currentRow() + 1))
-                return True
-            if key == Qt.Key_Up:
-                target = self.list_widget if in_search_mode else self.cat_items_list
-                if target.count() > 0:
-                    target.setCurrentRow(max(0, target.currentRow() - 1))
-                return True
-            if not in_search_mode and key in (Qt.Key_Right, Qt.Key_Left):
-                delta = 1 if key == Qt.Key_Right else -1
-                if self.cat_list.count() > 0:
-                    nxt = max(0, min(self.cat_list.count() - 1, self.cat_list.currentRow() + delta))
-                    self.cat_list.setCurrentRow(nxt)
-                return True
-            if key in (Qt.Key_Return, Qt.Key_Enter):
-                target = self.list_widget if in_search_mode else self.cat_items_list
-                cur = target.currentItem()
-                if cur is not None:
-                    self._on_item_activated(cur)
-                return True
-            if watched is not self.search_edit and event.text() and event.text().isprintable():
-                self.search_edit.setFocus()
-                self.search_edit.setText(self.search_edit.text() + event.text())
-                return True
-        return super().eventFilter(watched, event)
 
 
 class PortPickerPopup(QFrame):

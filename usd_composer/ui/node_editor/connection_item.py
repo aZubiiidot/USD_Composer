@@ -70,10 +70,10 @@ class ConnectionItem(QGraphicsPathItem):
             self.is_cut_highlighted = highlight
             self.update()
 
-    def start_rewire(self, cursor_pos: QPointF):
+    def start_rewire(self, cursor_pos: QPointF, end_type: Optional[str] = None):
         self.is_rewire_active = True
         self.rewire_cursor_pos = cursor_pos
-        self.rewire_end_type = None
+        self.rewire_end_type = end_type
         self.rewire_snapped_pos = None
         self.update_path()
 
@@ -220,6 +220,18 @@ class ConnectionItem(QGraphicsPathItem):
                 return
 
             if self.rewire_cursor_pos:
+                if self.rewire_end_type == "target":
+                    path, is_up, arrow_pt = self.calculate_styled_path(start_pos, self.rewire_cursor_pos, self.wire_style)
+                    self._is_upward = is_up
+                    self._arrow_point = arrow_pt
+                    self.setPath(path)
+                    return
+                if self.rewire_end_type == "source":
+                    path, is_up, arrow_pt = self.calculate_styled_path(self.rewire_cursor_pos, end_pos, self.wire_style)
+                    self._is_upward = is_up
+                    self._arrow_point = arrow_pt
+                    self.setPath(path)
+                    return
                 # Linear breakpoint at cursor: Source -> Cursor -> Target
                 path = QPainterPath()
                 path.moveTo(start_pos)
@@ -255,9 +267,9 @@ class ConnectionItem(QGraphicsPathItem):
         """Calculates approximate distance from point to connection curve."""
         path = self.path()
         min_dist = float("inf")
-        # Sample 25 points along the curve
-        for i in range(25):
-            sample_pt = path.pointAtPercent(i * 0.04)
+        steps = 40
+        for i in range(steps + 1):
+            sample_pt = path.pointAtPercent(i / float(steps))
             dist = (pt - sample_pt).manhattanLength()
             if dist < min_dist:
                 min_dist = dist

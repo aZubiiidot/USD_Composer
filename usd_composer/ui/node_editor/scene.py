@@ -49,9 +49,13 @@ class NodeScene(QGraphicsScene):
         self.rewire_candidate_node: Optional[NodeItem] = None
         self.rewire_mode: Optional[str] = None  # 'target_socket', 'source_socket', 'insert_node'
         self.rewire_end_type: Optional[str] = None
+        self._rewire_preview_node: Optional[NodeItem] = None
+        self._rewire_detached_end: Optional[str] = None
+        self._rewire_start_pos: Optional[QPointF] = None
 
-        # Shake to disconnect history (timestamp, x, y)
+        # Shake to disconnect history (timestamp, x, y) & post-shake cooldown
         self._shake_samples: List[Tuple[float, float, float]] = []
+        self._just_shook_node_id: Optional[str] = None
 
         # Colors for grid
         self.bg_color = QColor("#1f1f1f")
@@ -169,7 +173,11 @@ class NodeScene(QGraphicsScene):
         self.rewire_candidate_node = None
         self.rewire_mode = None
         self.rewire_end_type = None
+        self._rewire_preview_node = None
+        self._rewire_detached_end = None
+        self._rewire_start_pos = None
         self._shake_samples.clear()
+        self._just_shook_node_id = None
 
         for ci in list(self.connection_items):
             self.removeItem(ci)
@@ -340,18 +348,127 @@ class NodeScene(QGraphicsScene):
 
         return None, None, None
 
+    @staticmethod
+    def _resolve_preferred_io_sockets(node: BaseNode) -> Tuple[Optional[str], Optional[str]]:
+        in_sock = next((s.name for s in node.inputs if s.name == "input"), None)
+        if in_sock is None and node.inputs:
+            in_sock = node.inputs[0].name
+        out_sock = next((s.name for s in node.outputs if s.name == "output"), None)
+        if out_sock is None and node.outputs:
+            out_sock = node.outputs[0].name
+        return in_sock, out_sock
+
+    def _would_rewire_create_cycle(
+        self,
+        source_id: str,
+        target_id: str,
+        exclude_conn: Optional[NodeConnection] = None,
+    ) -> bool:
+        if source_id == target_id:
+            return True
+        visited = set()
+        queue = [target_id]
+        while queue:
+            curr = queue.pop(0)
+            if curr == source_id:
+                return True
+            if curr not in visited:
+                visited.add(curr)
+                for conn in self.graph.get_outgoing_connections(curr):
+                    if exclude_conn is not None and conn == exclude_conn:
+                        continue
+                    queue.append(conn.target_node_id)
+        return False
+
+    def _trigger_cook_fallback(self):
+        views = self.views()
+        if views:
+            win = views[0].window()
+            cook_fn = getattr(win, "_cook_graph", None)
+            if cook_fn is not None and cook_fn not in self.graph.on_graph_dirty:
+                cook_fn()
+
+    def _find_node_interaction(
+        self, cur_pos: QPointF, ci: ConnectionItem
+    ) -> Tuple[Optional[str], Optional[NodeItem], Optional[SocketItem]]:
+        """
+        Determines how cur_pos interacts with nodes during wire rewiring:
+        - Pass 1 (On node surface y_top <= y <= y_bottom): 'insert_node' when node has input+output,
+          or 'target_socket' on 0-output sink nodes (e.g. RopUsdNode). Always takes priority over overhang zones.
+        - Pass 2 (Above/Below overhang +-50 px): closest 'target_socket' or 'source_socket'.
+        Returns (mode, node_item, socket_item).
+        """
+        conn = ci.connection
+        src_id = conn.source_node_id if conn else None
+        dst_id = conn.target_node_id if conn else None
+        y = cur_pos.y()
+
+        candidates = []
+        for node_item in self.node_items.values():
+            pos = node_item.scenePos()
+            x_left = pos.x() - 15.0
+            x_right = pos.x() + node_item.WIDTH + 15.0
+            if not (x_left <= cur_pos.x() <= x_right):
+                continue
+
+            nid = node_item.node.id
+            in_name, out_name = self._resolve_preferred_io_sockets(node_item.node)
+            in_sock = node_item.input_sockets.get(in_name) if in_name else None
+            out_sock = node_item.output_sockets.get(out_name) if out_name else None
+            y_top = pos.y()
+            y_bottom = pos.y() + node_item.HEIGHT
+            candidates.append((node_item, nid, y_top, y_bottom, in_sock, out_sock))
+
+        # Pass 1: Direct body hover (always beats overhang zones of neighboring nodes)
+        for node_item, nid, y_top, y_bottom, in_sock, out_sock in candidates:
+            if y_top <= y <= y_bottom and nid not in (src_id, dst_id):
+                if in_sock and out_sock:
+                    if src_id and dst_id and not (
+                        self._would_rewire_create_cycle(src_id, nid, conn)
+                        or self._would_rewire_create_cycle(nid, dst_id, conn)
+                    ):
+                        return "insert_node", node_item, None
+                elif in_sock and not out_sock:
+                    if src_id and not self._would_rewire_create_cycle(src_id, nid, conn):
+                        return "target_socket", node_item, in_sock
+
+        # Pass 2: Closest overhang socket zone
+        best_dist = float("inf")
+        best_hit: Tuple[Optional[str], Optional[NodeItem], Optional[SocketItem]] = (None, None, None)
+        for node_item, nid, y_top, y_bottom, in_sock, out_sock in candidates:
+            if (y_top - 50.0) <= y < y_top:
+                if nid != src_id and in_sock and not (src_id and self._would_rewire_create_cycle(src_id, nid, conn)):
+                    d = (cur_pos - in_sock.scenePos()).manhattanLength()
+                    if d < best_dist:
+                        best_dist = d
+                        best_hit = ("target_socket", node_item, in_sock)
+            elif y_bottom < y <= (y_bottom + 50.0):
+                if nid != dst_id and out_sock and not (dst_id and self._would_rewire_create_cycle(nid, dst_id, conn)):
+                    d = (cur_pos - out_sock.scenePos()).manhattanLength()
+                    if d < best_dist:
+                        best_dist = d
+                        best_hit = ("source_socket", node_item, out_sock)
+
+        return best_hit
+
     def _update_rewire_node_preview(self, ci: ConnectionItem, node_item: NodeItem):
         """Displays prospective insertion connections when dragging a wire over a node's body."""
         src_sock = ci.source_socket
         dst_sock = ci.target_socket
-        in_sock = next(iter(node_item.input_sockets.values()), None)
-        out_sock = next(iter(node_item.output_sockets.values()), None)
+        in_name, out_name = self._resolve_preferred_io_sockets(node_item.node)
+        in_sock = node_item.input_sockets.get(in_name) if in_name else None
+        out_sock = node_item.output_sockets.get(out_name) if out_name else None
 
         if not (src_sock and dst_sock and in_sock and out_sock):
+            self.clear_drop_preview()
             return
+
+        if self._rewire_preview_node is not node_item:
+            self.clear_drop_preview()
 
         ci.setVisible(False)
         if not self.preview_connection_items:
+            self._rewire_preview_node = node_item
             p1 = ConnectionItem(
                 source_socket=src_sock,
                 target_socket=in_sock,
@@ -379,29 +496,49 @@ class NodeScene(QGraphicsScene):
         Displays dashed yellow preview connections when within proximity.
         """
         nid = node_item.node.id if (hasattr(node_item, "node") and node_item.node) else None
+        if nid and nid == getattr(self, "_just_shook_node_id", None):
+            self.clear_drop_preview()
+            return
+
+        node = getattr(node_item, "node", None)
+        if node is None:
+            self.clear_drop_preview()
+            return
+        in_name, out_name = self._resolve_preferred_io_sockets(node)
+        in_sock = node_item.input_sockets.get(in_name) if in_name else None
+        out_sock = node_item.output_sockets.get(out_name) if out_name else None
+        if not (in_sock and out_sock):
+            self.clear_drop_preview()
+            return
+
         closest_conn: Optional[ConnectionItem] = None
         closest_dist = 40.0
 
         for ci in self.connection_items:
             if not ci.connection:
                 continue
-            # Avoid self-loops
+            # Avoid self-loops and cycles
             if nid and (ci.connection.source_node_id == nid or ci.connection.target_node_id == nid):
+                continue
+            if nid and (
+                self._would_rewire_create_cycle(ci.connection.source_node_id, nid, ci.connection)
+                or self._would_rewire_create_cycle(nid, ci.connection.target_node_id, ci.connection)
+            ):
                 continue
             dist = ci.distance_to_point(center_pos)
             if dist < closest_dist:
                 closest_dist = dist
                 closest_conn = ci
 
-        if closest_conn != self.active_drop_target_connection:
+        if closest_conn != self.active_drop_target_connection or (
+            closest_conn is not None and self.active_drop_candidate_node is not node_item
+        ):
             self.clear_drop_preview()
             if closest_conn:
                 self.active_drop_target_connection = closest_conn
                 self.active_drop_candidate_node = node_item
                 src_sock = closest_conn.source_socket
                 dst_sock = closest_conn.target_socket
-                in_sock = next(iter(node_item.input_sockets.values()), None)
-                out_sock = next(iter(node_item.output_sockets.values()), None)
 
                 if src_sock and dst_sock and in_sock and out_sock:
                     p1 = ConnectionItem(source_socket=src_sock, target_socket=in_sock,
@@ -422,6 +559,7 @@ class NodeScene(QGraphicsScene):
         self.preview_connection_items.clear()
         self.active_drop_target_connection = None
         self.active_drop_candidate_node = None
+        self._rewire_preview_node = None
 
     def _get_undo_stack(self):
         views = self.views()
@@ -442,22 +580,24 @@ class NodeScene(QGraphicsScene):
             self.clear_drop_preview()
             return False
 
+        if node.id == getattr(self, "_just_shook_node_id", None):
+            self.clear_drop_preview()
+            return False
+
         src_id = ci.connection.source_node_id
         src_out = ci.connection.source_output
         dst_id = ci.connection.target_node_id
         dst_in = ci.connection.target_input
 
-        # Guard against self connection
-        if node.id in (src_id, dst_id):
+        # Guard against self connection and cycles
+        if node.id in (src_id, dst_id) or (
+            self._would_rewire_create_cycle(src_id, node.id, ci.connection)
+            or self._would_rewire_create_cycle(node.id, dst_id, ci.connection)
+        ):
             self.clear_drop_preview()
             return False
 
-        in_sock = next((s.name for s in node.inputs if s.name == "input"), None)
-        if in_sock is None and node.inputs:
-            in_sock = node.inputs[0].name
-        out_sock = next((s.name for s in node.outputs if s.name == "output"), None)
-        if out_sock is None and node.outputs:
-            out_sock = node.outputs[0].name
+        in_sock, out_sock = self._resolve_preferred_io_sockets(node)
         if not in_sock or not out_sock:
             self.clear_drop_preview()
             return False
@@ -476,19 +616,14 @@ class NodeScene(QGraphicsScene):
                 self.graph.connect(node.id, out_sock, dst_id, dst_in)
 
         self.clear_drop_preview()
-
-        # Recook graph only if graph dirty listener isn't already bound to _cook_graph
-        views = self.views()
-        if views:
-            win = views[0].window()
-            cook_fn = getattr(win, "_cook_graph", None)
-            if cook_fn is not None and cook_fn not in self.graph.on_graph_dirty:
-                cook_fn()
+        self._trigger_cook_fallback()
         return True
 
     # --- Shake to Disconnect ---
 
     def _check_shake_gesture(self, node_item: NodeItem, pos: QPointF):
+        if node_item.node.id == getattr(self, "_just_shook_node_id", None):
+            return
         now = time.time()
         self._shake_samples.append((now, pos.x(), pos.y()))
         # Keep samples from last 0.45s
@@ -522,43 +657,50 @@ class NodeScene(QGraphicsScene):
         if not incoming and not outgoing:
             return
 
+        self._just_shook_node_id = nid
         ust = self._get_undo_stack()
-        if ust:
-            ust.beginMacro("Shake to Disconnect")
-            for conn in incoming + outgoing:
-                ust.push(DisconnectCommand(self.graph, conn))
-            if incoming and outgoing:
-                ust.push(ConnectCommand(
-                    self.graph,
+        with self.graph.batch_updates():
+            can_bridge = bool(
+                incoming
+                and outgoing
+                and not self._would_rewire_create_cycle(
                     incoming[0].source_node_id,
-                    incoming[0].source_output,
                     outgoing[0].target_node_id,
-                    outgoing[0].target_input
-                ))
-            ust.endMacro()
-        else:
-            for conn in incoming + outgoing:
-                self.graph.disconnect(conn)
-            if incoming and outgoing:
-                self.graph.connect(
-                    incoming[0].source_node_id,
-                    incoming[0].source_output,
-                    outgoing[0].target_node_id,
-                    outgoing[0].target_input
+                    exclude_conn=incoming[0],
                 )
+            )
+            if ust:
+                ust.beginMacro("Shake to Disconnect")
+                for conn in incoming + outgoing:
+                    ust.push(DisconnectCommand(self.graph, conn))
+                if can_bridge:
+                    ust.push(ConnectCommand(
+                        self.graph,
+                        incoming[0].source_node_id,
+                        incoming[0].source_output,
+                        outgoing[0].target_node_id,
+                        outgoing[0].target_input,
+                    ))
+                ust.endMacro()
+            else:
+                for conn in incoming + outgoing:
+                    self.graph.disconnect(conn)
+                if can_bridge:
+                    self.graph.connect(
+                        incoming[0].source_node_id,
+                        incoming[0].source_output,
+                        outgoing[0].target_node_id,
+                        outgoing[0].target_input,
+                    )
 
         self.clear_drop_preview()
         self._shake_samples.clear()
-
-        views = self.views()
-        if views:
-            win = views[0].window()
-            if hasattr(win, "_cook_graph"):
-                win._cook_graph()
+        self._trigger_cook_fallback()
 
     # --- Mouse Event Handling ---
 
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent):
+        self._just_shook_node_id = None
         # 1. Detect socket click FIRST - always pulls a new connection branch! Never detaches!
         item = self.itemAt(event.scenePos(), self.views()[0].transform() if self.views() else None)
         socket_item = item if isinstance(item, SocketItem) else (item.parentItem() if item and isinstance(item.parentItem(), SocketItem) else None)
@@ -602,7 +744,7 @@ class NodeScene(QGraphicsScene):
                 event.accept()
                 return
 
-        # 2. Clicking directly on an existing wire to rewire it with linear breakpoint!
+        # 2. Clicking directly on an existing wire (or wire end) to rewire / unplug
         if event.button() == Qt.LeftButton:
             node_item = item if isinstance(item, NodeItem) else (item.parentItem() if item and isinstance(item.parentItem(), NodeItem) else None)
             if not node_item:
@@ -611,7 +753,18 @@ class NodeScene(QGraphicsScene):
                     self.active_rewire_connection = ci
                     self.rewire_candidate_socket = None
                     self.rewire_end_type = None
-                    ci.start_rewire(event.scenePos())
+                    self._rewire_start_pos = event.scenePos()
+                    p_src = ci.source_socket.get_scene_pos() if ci.source_socket else event.scenePos()
+                    p_dst = ci.target_socket.get_scene_pos() if ci.target_socket else event.scenePos()
+                    wire_span = (p_dst - p_src).manhattanLength()
+                    end_thresh = min(28.0, max(12.0, wire_span * 0.35))
+                    d_src = (event.scenePos() - p_src).manhattanLength()
+                    d_dst = (event.scenePos() - p_dst).manhattanLength()
+                    if min(d_src, d_dst) <= end_thresh:
+                        self._rewire_detached_end = "target" if d_dst <= d_src else "source"
+                    else:
+                        self._rewire_detached_end = None
+                    ci.start_rewire(event.scenePos(), end_type=self._rewire_detached_end)
                     event.accept()
                     return
 
@@ -650,7 +803,7 @@ class NodeScene(QGraphicsScene):
                 self.rewire_mode = None
                 self.rewire_candidate_socket = None
                 self.rewire_candidate_node = None
-                ci.update_rewire(cur_pos)
+                ci.update_rewire(cur_pos, end_type=self._rewire_detached_end)
 
             event.accept()
             return
@@ -669,7 +822,9 @@ class NodeScene(QGraphicsScene):
             event.accept()
             return
 
-        # Moving selected nodes -> Check Drop on Wire and Shake gesture
+        super().mouseMoveEvent(event)
+
+        # Moving selected nodes -> Evaluate Drop on Wire and Shake AFTER Qt updates item position (eliminates 1-event lag)
         if (event.buttons() & Qt.LeftButton) and not self.active_drag_connection:
             selected_nodes = [i for i in self.selectedItems() if isinstance(i, NodeItem)]
             if len(selected_nodes) == 1:
@@ -678,8 +833,6 @@ class NodeScene(QGraphicsScene):
                 self.update_drop_on_wire_preview(node_item, node_center)
                 self._check_shake_gesture(node_item, event.scenePos())
 
-        super().mouseMoveEvent(event)
-
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent):
         # 0. Releasing wire rewire
         if self.active_rewire_connection:
@@ -687,6 +840,12 @@ class NodeScene(QGraphicsScene):
             mode = self.rewire_mode
             cand_sock = self.rewire_candidate_socket
             cand_node = self.rewire_candidate_node
+            detached_end = self._rewire_detached_end
+            moved_dist = (
+                (event.scenePos() - self._rewire_start_pos).manhattanLength()
+                if self._rewire_start_pos is not None
+                else 0.0
+            )
 
             self.clear_drop_preview()
             ci.setVisible(True)
@@ -696,25 +855,27 @@ class NodeScene(QGraphicsScene):
             self.rewire_candidate_socket = None
             self.rewire_candidate_node = None
             self.rewire_mode = None
+            self._rewire_detached_end = None
+            self._rewire_start_pos = None
 
             ust = self._get_undo_stack()
             if mode == "insert_node" and cand_node and ci.connection:
-                # "amire rahuzom azon atmenjen"
                 old_conn = ci.connection
                 c_node = cand_node.node
                 nid = c_node.id
-                in_sock = next((s.name for s in c_node.inputs if s.name == "input"), None)
-                if in_sock is None and c_node.inputs:
-                    in_sock = c_node.inputs[0].name
-                out_sock = next((s.name for s in c_node.outputs if s.name == "output"), None)
-                if out_sock is None and c_node.outputs:
-                    out_sock = c_node.outputs[0].name
+                in_sock, out_sock = self._resolve_preferred_io_sockets(c_node)
                 src_id = old_conn.source_node_id
                 src_out = old_conn.source_output
                 dst_id = old_conn.target_node_id
                 dst_in = old_conn.target_input
 
-                if in_sock and out_sock:
+                valid_insert = (
+                    bool(in_sock and out_sock)
+                    and nid not in (src_id, dst_id)
+                    and not self._would_rewire_create_cycle(src_id, nid, old_conn)
+                    and not self._would_rewire_create_cycle(nid, dst_id, old_conn)
+                )
+                if valid_insert:
                     with self.graph.batch_updates():
                         if ust:
                             ust.beginMacro("Rewire Insert Node")
@@ -726,73 +887,102 @@ class NodeScene(QGraphicsScene):
                             self.graph.disconnect(old_conn)
                             self.graph.connect(src_id, src_out, nid, in_sock)
                             self.graph.connect(nid, out_sock, dst_id, dst_in)
-
-                    views = self.views()
-                    if views:
-                        cook_fn = getattr(views[0].window(), "_cook_graph", None)
-                        if cook_fn is not None and cook_fn not in self.graph.on_graph_dirty:
-                            cook_fn()
+                    self._trigger_cook_fallback()
+                else:
+                    ci.setSelected(True)
+                    ci.update_path()
 
             elif mode == "target_socket" and cand_sock and ci.connection:
                 old_conn = ci.connection
-                with self.graph.batch_updates():
-                    if ust:
-                        ust.beginMacro("Rewire Target")
-                        ust.push(DisconnectCommand(self.graph, old_conn))
-                        ust.push(ConnectCommand(
-                            self.graph,
-                            old_conn.source_node_id,
-                            old_conn.source_output,
-                            cand_sock.node_item.node.id,
-                            cand_sock.socket_def.name,
-                        ))
-                        ust.endMacro()
-                    else:
-                        self.graph.disconnect(old_conn)
-                        self.graph.connect(
-                            old_conn.source_node_id,
-                            old_conn.source_output,
-                            cand_sock.node_item.node.id,
-                            cand_sock.socket_def.name,
-                        )
-                views = self.views()
-                if views:
-                    cook_fn = getattr(views[0].window(), "_cook_graph", None)
-                    if cook_fn is not None and cook_fn not in self.graph.on_graph_dirty:
-                        cook_fn()
+                new_dst_id = cand_sock.node_item.node.id
+                new_dst_in = cand_sock.socket_def.name
+                same_wire = (new_dst_id == old_conn.target_node_id and new_dst_in == old_conn.target_input)
+                has_in_sock = any(s.name == new_dst_in for s in cand_sock.node_item.node.inputs)
+                valid_target = (
+                    not same_wire
+                    and has_in_sock
+                    and old_conn.source_node_id != new_dst_id
+                    and not self._would_rewire_create_cycle(old_conn.source_node_id, new_dst_id, old_conn)
+                )
+                if valid_target:
+                    with self.graph.batch_updates():
+                        if ust:
+                            ust.beginMacro("Rewire Target")
+                            ust.push(DisconnectCommand(self.graph, old_conn))
+                            ust.push(ConnectCommand(
+                                self.graph,
+                                old_conn.source_node_id,
+                                old_conn.source_output,
+                                new_dst_id,
+                                new_dst_in,
+                            ))
+                            ust.endMacro()
+                        else:
+                            self.graph.disconnect(old_conn)
+                            self.graph.connect(
+                                old_conn.source_node_id,
+                                old_conn.source_output,
+                                new_dst_id,
+                                new_dst_in,
+                            )
+                    self._trigger_cook_fallback()
+                else:
+                    ci.setSelected(True)
+                    ci.update_path()
 
             elif mode == "source_socket" and cand_sock and ci.connection:
                 old_conn = ci.connection
+                new_src_id = cand_sock.node_item.node.id
+                new_src_out = cand_sock.socket_def.name
+                same_wire = (new_src_id == old_conn.source_node_id and new_src_out == old_conn.source_output)
+                has_out_sock = any(s.name == new_src_out for s in cand_sock.node_item.node.outputs)
+                valid_source = (
+                    not same_wire
+                    and has_out_sock
+                    and new_src_id != old_conn.target_node_id
+                    and not self._would_rewire_create_cycle(new_src_id, old_conn.target_node_id, old_conn)
+                )
+                if valid_source:
+                    with self.graph.batch_updates():
+                        if ust:
+                            ust.beginMacro("Rewire Source")
+                            ust.push(DisconnectCommand(self.graph, old_conn))
+                            ust.push(ConnectCommand(
+                                self.graph,
+                                new_src_id,
+                                new_src_out,
+                                old_conn.target_node_id,
+                                old_conn.target_input,
+                            ))
+                            ust.endMacro()
+                        else:
+                            self.graph.disconnect(old_conn)
+                            self.graph.connect(
+                                new_src_id,
+                                new_src_out,
+                                old_conn.target_node_id,
+                                old_conn.target_input,
+                            )
+                    self._trigger_cook_fallback()
+                else:
+                    ci.setSelected(True)
+                    ci.update_path()
+
+            elif detached_end in ("target", "source") and moved_dist >= 8.0 and ci.connection:
+                old_conn = ci.connection
                 with self.graph.batch_updates():
                     if ust:
-                        ust.beginMacro("Rewire Source")
-                        ust.push(DisconnectCommand(self.graph, old_conn))
-                        ust.push(ConnectCommand(
-                            self.graph,
-                            cand_sock.node_item.node.id,
-                            cand_sock.socket_def.name,
-                            old_conn.target_node_id,
-                            old_conn.target_input,
-                        ))
-                        ust.endMacro()
+                        ust.push(DisconnectCommand(self.graph, old_conn, "Detach Wire"))
                     else:
                         self.graph.disconnect(old_conn)
-                        self.graph.connect(
-                            cand_sock.node_item.node.id,
-                            cand_sock.socket_def.name,
-                            old_conn.target_node_id,
-                            old_conn.target_input,
-                        )
-                views = self.views()
-                if views:
-                    cook_fn = getattr(views[0].window(), "_cook_graph", None)
-                    if cook_fn is not None and cook_fn not in self.graph.on_graph_dirty:
-                        cook_fn()
+                self._trigger_cook_fallback()
+
             else:
-                # Released on empty canvas: restore original connection without disconnecting!
+                # Released on empty canvas from midpoint (or plain click): restore original connection intact
                 ci.setSelected(True)
                 ci.update_path()
 
+            self._just_shook_node_id = None
             event.accept()
             return
 
@@ -801,6 +991,7 @@ class NodeScene(QGraphicsScene):
             self.commit_drop_on_wire()
         self.clear_drop_preview()
         self._shake_samples.clear()
+        self._just_shook_node_id = None
 
         # 2. Releasing active wire drag
         if self.active_drag_connection:

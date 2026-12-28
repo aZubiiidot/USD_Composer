@@ -18,7 +18,7 @@ from usd_composer.schemas import apply_api_schema, get_available_primitive_types
 class ConfigurePrimitiveNode(BaseNode):
     node_type = "configure_primitive"
     nice_name = "Configure Primitive"
-    category = "Primitive"
+    category = "Primitives"
     description = "Configures prim metadata, schema, draw mode, assetInfo, and customData on target primitives."
 
     _ENABLE_FOR_PARAM = {

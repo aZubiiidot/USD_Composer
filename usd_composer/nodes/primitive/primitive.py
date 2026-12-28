@@ -20,7 +20,7 @@ from usd_composer.nodes.base import BaseNode, register_node, validate_prim_path
 class PrimitiveNode(BaseNode):
     node_type = "primitive"
     nice_name = "Primitive"
-    category = "Primitive"
+    category = "Primitives"
     description = "Procedurally authors USD primitives and hierarchy matching Houdini Solaris Primitive LOP."
 
     def _init_parameters(self):
