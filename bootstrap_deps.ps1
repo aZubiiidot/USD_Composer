@@ -365,24 +365,74 @@ try {
     }
 
     # ------------------------------------------------------------------
-    # 6. OptiX SDK 9.1.0 Detection & Native C++20/CUDA Release Build
+    # 6. GPU / CUDA / OptiX SDK 9.1.0 Detection & Native C++20/CUDA Release Build
     #    (bc7enc_rdo is handled automatically via CMake FetchContent if missing)
     # ------------------------------------------------------------------
-    Write-Host "[6/8] Detecting NVIDIA OptiX SDK & configuring native CMake build..." -ForegroundColor Yellow
+    Write-Host "[6/8] Detecting GPU, CUDA & OptiX SDK 9.1.0 and configuring native CMake build..." -ForegroundColor Yellow
     $OptixSwitch = "ON"
     if ($SkipOptiX) {
         $OptixSwitch = "OFF"
-        Write-Host "      -SkipOptiX requested -> configuring OpenGL-only build (-DUC_ENABLE_OPTIX=OFF)."
+        Write-Host "      -SkipOptiX requested -> configuring OpenGL 4.5 Lookdev build (-DUC_ENABLE_OPTIX=OFF)."
     } else {
+        $gpuNames = @()
+        try {
+            $gpus = Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue
+            if ($null -eq $gpus) {
+                $gpus = Get-WmiObject -Class Win32_VideoController -ErrorAction SilentlyContinue
+            }
+            $gpuNames = @($gpus | ForEach-Object { $_.Name } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        } catch {
+            $gpuNames = @()
+        }
+        $hasNvidiaGpu = [bool]($gpuNames | Where-Object { $_ -match 'NVIDIA' })
+        $gpuSummary = if ($gpuNames.Count -gt 0) { $gpuNames -join ', ' } else { 'unknown' }
+
         $optixCand = $env:OPTIX_SDK_DIR
         if (-not $optixCand) { $optixCand = $env:OptiX_INSTALL_DIR }
         if (-not $optixCand) { $optixCand = "C:\ProgramData\NVIDIA Corporation\OptiX SDK 9.1.0" }
-        $hasNvcc = $null -ne (Get-Command nvcc -ErrorAction SilentlyContinue)
-        if (-not (Test-Path -LiteralPath (Join-Path $optixCand "include\optix.h")) -or -not $hasNvcc) {
+        $hasOptix = $false
+        try {
+            $hasOptix = [bool](Test-Path -LiteralPath (Join-Path $optixCand "include\optix.h") -ErrorAction SilentlyContinue)
+        } catch {
+            $hasOptix = $false
+        }
+
+        $nvccCmd = Get-Command nvcc -ErrorAction SilentlyContinue
+        $nvccExe = if ($nvccCmd) { $nvccCmd.Source } else { $null }
+        if (-not $nvccExe -and $env:CUDA_PATH) {
+            $candNvcc = Join-Path $env:CUDA_PATH "bin\nvcc.exe"
+            if (Test-Path -LiteralPath $candNvcc -ErrorAction SilentlyContinue) { $nvccExe = $candNvcc }
+        }
+        if (-not $nvccExe) {
+            $cudaToolkitRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
+            if (Test-Path -LiteralPath $cudaToolkitRoot -ErrorAction SilentlyContinue) {
+                $nvccHit = Get-ChildItem -Path (Join-Path $cudaToolkitRoot "v*\bin\nvcc.exe") -ErrorAction SilentlyContinue |
+                    Sort-Object FullName -Descending |
+                    Select-Object -First 1
+                if ($nvccHit) { $nvccExe = $nvccHit.FullName }
+            }
+        }
+        $hasNvcc = -not [string]::IsNullOrWhiteSpace($nvccExe)
+
+        if ($gpuNames.Count -gt 0 -and -not $hasNvidiaGpu -and [string]::IsNullOrWhiteSpace($env:OPTIX_SDK_DIR)) {
             $OptixSwitch = "OFF"
-            Write-Warning "OptiX SDK 9.1.0 ($optixCand) or CUDA nvcc not found; falling back to OpenGL-only build (-DUC_ENABLE_OPTIX=OFF). Install NVIDIA CUDA Toolkit 12.6+ and OptiX SDK 9.1.0 separately to enable RTX Path Tracing."
+            Write-Host "      Non-NVIDIA GPU detected ($gpuSummary); configuring OpenGL 4.5 Lookdev build (OptiX/CUDA not required)." -ForegroundColor Cyan
+        } elseif ($hasOptix -and $hasNvcc) {
+            $OptixSwitch = "ON"
+            if (-not $nvccCmd -and $nvccExe) {
+                $nvccBin = Split-Path -Parent $nvccExe
+                if ($nvccBin -and (Test-Path -LiteralPath $nvccBin)) {
+                    $env:PATH = "$nvccBin;$env:PATH"
+                }
+            }
+            Write-Host "      [OK] NVIDIA GPU + CUDA + OptiX SDK found; enabling RTX backend ($gpuSummary | nvcc: $nvccExe | OptiX: $optixCand)." -ForegroundColor Green
         } else {
-            Write-Host "      [OK] OptiX SDK found at $optixCand; enabling RTX backend." -ForegroundColor Green
+            $OptixSwitch = "OFF"
+            $missing = @()
+            if (-not $hasNvcc) { $missing += "CUDA Toolkit 12.6+ (nvcc)" }
+            if (-not $hasOptix) { $missing += "OptiX SDK 9.1.0 ($optixCand)" }
+            $missingText = $missing -join " and "
+            Write-Warning "Detected GPU ($gpuSummary), missing $missingText -> configuring OpenGL 4.5 Lookdev build (-DUC_ENABLE_OPTIX=OFF). Install the missing component(s) and re-run .\bootstrap_deps.ps1 later to enable RTX Path Tracing."
         }
     }
 

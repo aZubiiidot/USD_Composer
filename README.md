@@ -34,69 +34,73 @@ It runs as an isolated native desktop application built on **Python 3.11 / PySid
 
 ---
 
-## Step-by-Step Build Guide (Windows 10/11 x64)
+## Installation & Build Guide
+
+### GPU Support & Backend Selection
+
+| Hardware | Build & Rendering Support |
+| :--- | :--- |
+| **NVIDIA RTX** (`RTX 20/30/40/50` or Ada/Blackwell workstation, Driver `>= R590`) | **Full build:** OpenGL 4.5 Deferred Lookdev + OptiX 9.1 RTX Path Tracer (requires CUDA Toolkit + OptiX SDK 9.1; can also be built OpenGL-only). |
+| **AMD Radeon / Intel Arc / Older Non-RTX NVIDIA GTX** (`OpenGL 4.5+`) | **OpenGL 4.5 Core Deferred Lookdev:** all LOP nodes, MaterialX GLSL ShaderGen, DDS cache, and USD export work without CUDA or OptiX (RTX backend automatically disabled). |
+
+> **Note:** Verified on Windows 10/11 x64 with NVIDIA RTX hardware; non-NVIDIA OpenGL 4.5 GPUs run via standard OpenGL 4.5 Core (community feedback welcome).
+
+---
 
 ### Prerequisites
 
-1. **Windows 10 / 11 (64-bit)**
-2. **Visual Studio 2022 or 2026** with the **Desktop development with C++** workload and Windows 10/11 SDK
-3. **CMake `>= 3.24`** and **Git** on `PATH`
-4. *(Optional — required only for the RTX Path Tracer backend)*:
-   - **NVIDIA CUDA Toolkit `12.6+`**
-   - **NVIDIA OptiX SDK `9.1.0`** installed separately by the user under `C:\ProgramData\NVIDIA Corporation\OptiX SDK 9.1.0` (or `$env:OPTIX_SDK_DIR` — never redistributed in this repo)
-   - NVIDIA GPU Driver **`>= R590`** for OptiX 9.1 ABI
+Target OS: **Windows 10 / 11 (64-bit)** with **`~4 GB` free disk space**.
 
-### Option A — Automated Bootstrap with Prebuilt SDK (`bootstrap_deps.ps1`)
+**Required (all builds):**
 
-Sets up portable Python `3.11` under `runtime/python/`, installs `requirements.txt` (excluding `usd-core`), downloads the relocatable OpenUSD `26.11` + MaterialX + `usd-mdl` archive, NVIDIA MDL SDK `2026.0.2`, and Omni Core Materials `2.1.0`, generates `openusd_sdk.pth`, fetches `bc7enc_rdo` via CMake `FetchContent` if needed, detects OptiX, and builds `usd_composer_native`:
+| Tool | Requirement & Setup Notes |
+| :--- | :--- |
+| **[Git for Windows](https://git-scm.com/download/win)** | Required on `PATH`. |
+| **[CMake >= 3.24](https://cmake.org/download/)** | During installation, select **"Add CMake to the system PATH"**. |
+| **[Visual Studio 2022 or 2026](https://visualstudio.microsoft.com/downloads/)** (Community or higher) | Install the **Desktop development with C++** workload (includes Windows 10/11 SDK). |
+
+**Optional (NVIDIA OptiX 9.1 RTX Path Tracer only — skip for OpenGL-only / AMD / Intel / GTX):**
+
+| Component | Requirement & Setup Notes |
+| :--- | :--- |
+| **[NVIDIA Driver >= R590](https://www.nvidia.com/drivers)** | Required for the OptiX 9.1 runtime ABI. |
+| **[NVIDIA CUDA Toolkit 12.6+](https://developer.nvidia.com/cuda-downloads)** | Provides `nvcc` and CUDA libraries for OptiX/CUDA kernels. |
+| **[NVIDIA OptiX SDK 9.1.0](https://developer.nvidia.com/designworks/optix/download)** | Requires a free NVIDIA Developer account; install to `C:\ProgramData\NVIDIA Corporation\OptiX SDK 9.1.0` (or set `OPTIX_SDK_DIR`). |
+
+**Handled Automatically by `bootstrap_deps.ps1`:**
+
+Portable Python `3.11`, Python dependencies (`PySide6`, `PyOpenGL`, `OpenImageIO`, `OCIO`, `OIDN`, `nanobind`), prebuilt OpenUSD `26.11` + MaterialX + `usd-mdl`, NVIDIA MDL SDK `2026.0.2`, Omni Core Materials `2.1.0`, and `bc7enc_rdo` are fetched and verified automatically (SHA-256, no GitHub login required). **Do not install PyPI `usd-core`.**
+
+---
+
+### Step-by-Step Setup
+
+**Step 1 — Clone**
+
+```powershell
+git clone https://github.com/aZubiiidot/USD_Composer.git
+cd USD_Composer
+```
+
+**Step 2 — Bootstrap & Build**
+
+- **Auto-detect backend** (enables RTX when an NVIDIA GPU + CUDA + OptiX 9.1 are present, otherwise builds OpenGL-only):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\bootstrap_deps.ps1
 ```
 
-Optional flags:
-- `-NoCoreMdl`: skip downloading NVIDIA Omni Core Materials (`third_party/mdl/core/`)
-- `-SkipTests`: skip post-build isolated smoke checks
-
-### Option B — Full Source Bootstrap (`-FromSource`)
-
-Clones and compiles **Pixar OpenUSD `v26.11`** (with MaterialX), **`NVIDIA-Omniverse/usd-mdl`** (applying [`patches/plugin_loader_distiller.patch`](patches/plugin_loader_distiller.patch)), and the native extension from source:
+- **Explicit OpenGL-only build:**
 
 ```powershell
-.\bootstrap_deps.ps1 -FromSource
+powershell -ExecutionPolicy Bypass -File .\bootstrap_deps.ps1 -SkipOptiX
 ```
 
-### Option C — OpenGL-Only Build (No OptiX / CUDA Required)
+Optional flags: `-NoCoreMdl`, `-SkipTests`. *(First run takes ~3–10 min and finishes with an isolated smoke test.)*
 
-If CUDA/OptiX are not installed, or you explicitly want an OpenGL 4.5 + OpenUSD + MaterialX + BC7 build (e.g., CI runners):
+**Step 3 — Launch**
 
-```powershell
-.\bootstrap_deps.ps1 -SkipOptiX
-```
-
-Or configure CMake directly with `-DUC_ENABLE_OPTIX=OFF`:
-
-```powershell
-$env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Houdini|Side Effects') }) -join ';'
-$env:PYTHONNOUSERSITE = "1"; $env:PYTHONPATH = ""; $env:OCIO = ""
-cmake -S native -B native/build -A x64 -DPython_EXECUTABLE="$PWD\runtime\python\python.exe" -DUC_ENABLE_OPTIX=OFF
-cmake --build native/build --config Release
-```
-
-### Manual Native Rebuild (RTX Enabled)
-
-```powershell
-$env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Houdini|Side Effects') }) -join ';'
-$env:PYTHONNOUSERSITE = "1"; $env:PYTHONPATH = ""; $env:OCIO = ""
-cmake -S native -B native/build -A x64 -DPython_EXECUTABLE="$PWD\runtime\python\python.exe" -DUC_ENABLE_OPTIX=ON
-cmake --build native/build --config Release -- /m:4 /nr:false /v:minimal
-```
-
----
-
-## Running USD Composer
-
-Double-click [`run_composer.bat`](run_composer.bat) or launch from an isolated PowerShell session (stripping Houdini/SideFX from `PATH` to avoid OpenUSD DLL conflicts):
+Double-click [`run_composer.bat`](run_composer.bat) (isolates the runtime from system Houdini/SideFX/Python/OCIO installations), or launch from an isolated PowerShell session:
 
 ```powershell
 $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Houdini|Side Effects') }) -join ';'
@@ -106,9 +110,54 @@ $env:OCIO = ""
 .\runtime\python\python.exe -s -B -X faulthandler -m usd_composer.main
 ```
 
-Optional environment flags:
-- `USD_COMPOSER_GL_DEBUG=1`: enables OpenGL `GL_KHR_debug` callback logging
-- `USD_COMPOSER_LOG_DIR=<dir>` / `USD_COMPOSER_LOG_LEVEL=DEBUG`: overrides log output location/verbosity
+Optional diagnostics: `USD_COMPOSER_GL_DEBUG=1` (OpenGL `GL_KHR_debug` logs), `USD_COMPOSER_LOG_DIR=<dir>`, `USD_COMPOSER_LOG_LEVEL=DEBUG`.
+
+**Step 4 — Updating an Existing Clone**
+
+```powershell
+git pull
+powershell -ExecutionPolicy Bypass -File .\bootstrap_deps.ps1
+```
+
+*(Incremental native rebuilds take ~30–50s when C++/CUDA sources change; local `preferences/` are untouched.)*
+
+---
+
+### Troubleshooting
+
+- **PowerShell `ExecutionPolicy` blocks scripts:** Always invoke with `powershell -ExecutionPolicy Bypass -File .\bootstrap_deps.ps1`.
+- **OptiX or CUDA not detected:** `bootstrap_deps.ps1` automatically falls back to OpenGL 4.5 Lookdev (`-DUC_ENABLE_OPTIX=OFF`) instead of failing CMake; install CUDA Toolkit `12.6+` and OptiX SDK `9.1.0` later and re-run `bootstrap_deps.ps1` to enable RTX.
+- **Houdini installed alongside USD Composer:** Use [`run_composer.bat`](run_composer.bat) or strip `Houdini|Side Effects` from `PATH` and clear `OCIO` before invoking Python so SideFX DLLs never conflict with `third_party\OpenUSD-SDK`.
+- **Visual Studio or CMake not found after installation:** Open a **fresh** PowerShell window so updated `PATH` and VS installer environment variables are loaded.
+
+<details>
+<summary>Advanced: Build OpenUSD from Source or Manual CMake Rebuild</summary>
+
+Build **OpenUSD `v26.11`** (with MaterialX), **`NVIDIA-Omniverse/usd-mdl`** (applying [`patches/plugin_loader_distiller.patch`](patches/plugin_loader_distiller.patch)), and `usd_composer_native` from upstream sources:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\bootstrap_deps.ps1 -FromSource
+```
+
+Manual CMake rebuild (**OpenGL-only**, `-DUC_ENABLE_OPTIX=OFF`):
+
+```powershell
+$env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Houdini|Side Effects') }) -join ';'
+$env:PYTHONNOUSERSITE = "1"; $env:PYTHONPATH = ""; $env:OCIO = ""
+cmake -S native -B native/build -A x64 -DPython_EXECUTABLE="$PWD\runtime\python\python.exe" -DUC_ENABLE_OPTIX=OFF
+cmake --build native/build --config Release -- /m:4 /nr:false /v:minimal
+```
+
+Manual CMake rebuild (**RTX enabled**, `-DUC_ENABLE_OPTIX=ON`):
+
+```powershell
+$env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Houdini|Side Effects') }) -join ';'
+$env:PYTHONNOUSERSITE = "1"; $env:PYTHONPATH = ""; $env:OCIO = ""
+cmake -S native -B native/build -A x64 -DPython_EXECUTABLE="$PWD\runtime\python\python.exe" -DUC_ENABLE_OPTIX=ON
+cmake --build native/build --config Release -- /m:4 /nr:false /v:minimal
+```
+
+</details>
 
 ---
 
