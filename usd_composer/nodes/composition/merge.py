@@ -76,4 +76,5 @@ class MergeNode(BaseNode):
                 for ml in extra_stg.GetMutedLayers():
                     out_stage.MuteLayer(ml)
         out_stage.SetEditTarget(Usd.EditTarget(merge_layer))
+        self.ensure_default_prim(out_stage)
         return out_stage, merge_layer

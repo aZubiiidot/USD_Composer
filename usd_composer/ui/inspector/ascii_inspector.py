@@ -4,13 +4,15 @@ Allows inspecting live USDA text and layer diffs in real time.
 """
 
 import re
-from typing import Optional
+from typing import Optional, Tuple
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
     QPlainTextEdit,
     QPushButton,
+    QToolButton,
+    QButtonGroup,
     QCheckBox,
     QLabel,
     QApplication,
@@ -82,6 +84,9 @@ class UsdaSyntaxHighlighter(QSyntaxHighlighter):
         self._rules.append((re.compile(r"#[^\n]*"), _fmt("#9b72a8")))
 
     def highlightBlock(self, text: str) -> None:
+        # Guard syntax highlighting past 300K chars so large Composed Stage dumps stay instant
+        if self.currentBlock().position() > 300_000:
+            return
         for pattern, fmt in self._rules:
             for m in pattern.finditer(text):
                 start = m.start(1) if m.lastindex else m.start()
@@ -92,6 +97,7 @@ class UsdaSyntaxHighlighter(QSyntaxHighlighter):
 
 class AsciiInspector(QWidget):
     MAX_CHAR_COUNT = 500_000
+    MAX_COMPOSED_CHAR_COUNT = 1_500_000
 
     def __init__(self, stage_cache: StageCache, parent=None):
         super().__init__(parent)
@@ -99,6 +105,7 @@ class AsciiInspector(QWidget):
         self.current_node: Optional[BaseNode] = None
         self.current_stage: Optional[Usd.Stage] = None
         self.selected_external_layer: Optional[Sdf.Layer] = None
+        self._view_mode: str = "layer"  # "layer" | "composed"
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -107,6 +114,35 @@ class AsciiInspector(QWidget):
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(0, 0, 0, 0)
         toolbar.setSpacing(6)
+
+        mode_btn_css = (
+            "QToolButton { background: #262626; color: #b8b8b8; border: 1px solid #3c3c3c;"
+            " border-radius: 3px; padding: 2px 8px; font-size: 8pt; }"
+            "QToolButton:hover { background: #333333; color: #ffffff; }"
+            "QToolButton:checked { background: #3a2614; color: #f59e0b; border: 1px solid #e57e25; font-weight: bold; }"
+        )
+        self.btn_mode_layer = QToolButton(self)
+        self.btn_mode_layer.setText("Active Layer")
+        self.btn_mode_layer.setCheckable(True)
+        self.btn_mode_layer.setChecked(True)
+        self.btn_mode_layer.setToolTip("Inspect the active LOP layer or selected layer in Layers panel")
+        self.btn_mode_layer.setStyleSheet(mode_btn_css)
+
+        self.btn_mode_stage = QToolButton(self)
+        self.btn_mode_stage.setText("Composed Stage")
+        self.btn_mode_stage.setCheckable(True)
+        self.btn_mode_stage.setToolTip("Inspect the flattened composed USD stage ASCII output")
+        self.btn_mode_stage.setStyleSheet(mode_btn_css)
+
+        self._mode_btn_group = QButtonGroup(self)
+        self._mode_btn_group.setExclusive(True)
+        self._mode_btn_group.addButton(self.btn_mode_layer, 0)
+        self._mode_btn_group.addButton(self.btn_mode_stage, 1)
+        self.btn_mode_layer.toggled.connect(self._on_view_mode_toggled)
+        self.btn_mode_stage.toggled.connect(self._on_view_mode_toggled)
+
+        toolbar.addWidget(self.btn_mode_layer)
+        toolbar.addWidget(self.btn_mode_stage)
 
         self.layer_label = QLabel("Sdf.Layer", self)
         self.layer_label.setStyleSheet("color: #c8c8c8; font-weight: bold;")
@@ -192,8 +228,34 @@ class AsciiInspector(QWidget):
         if checked:
             self._refresh()
 
+    def _on_view_mode_toggled(self):
+        new_mode = "composed" if self.btn_mode_stage.isChecked() else "layer"
+        if new_mode != self._view_mode:
+            self._view_mode = new_mode
+            self._last_rendered_key = None
+            self._refresh()
+
+    @property
+    def view_mode(self) -> str:
+        return self._view_mode
+
+    def set_view_mode(self, mode: str):
+        norm = "composed" if str(mode).lower() in ("composed", "composed stage", "stage") else "layer"
+        btn = self.btn_mode_stage if norm == "composed" else self.btn_mode_layer
+        if not btn.isChecked():
+            btn.setChecked(True)
+        elif norm != self._view_mode:
+            self._view_mode = norm
+            self._last_rendered_key = None
+            self._refresh()
+
     def set_selected_node(self, node: Optional[BaseNode]):
+        prev_id = self.current_node.id if self.current_node is not None else None
+        new_id = node.id if node is not None else None
         self.current_node = node
+        if new_id != prev_id:
+            self.selected_external_layer = None
+            self._last_rendered_key = None
         if self.live_update_chk.isChecked():
             if self.isVisible():
                 self._refresh()
@@ -202,13 +264,17 @@ class AsciiInspector(QWidget):
 
     def set_stage(self, stage: Optional[Usd.Stage]):
         self.current_stage = stage
-        if self.current_node:
+        if self.current_node and self.selected_external_layer:
             cached_layer = self.stage_cache.get_layer(self.current_node.id)
-            if cached_layer and self.selected_external_layer:
-                # If external layer was inspecting this node's LOP layer, keep it synced
-                ident = self.selected_external_layer.identifier
-                if ident.startswith("/stage/") or ident == cached_layer.identifier:
-                    self.selected_external_layer = cached_layer
+            ident = self.selected_external_layer.identifier or ""
+            if cached_layer and (
+                ":/stage/" in ident or ident.startswith("/stage/") or ident == cached_layer.identifier
+            ):
+                self.selected_external_layer = cached_layer
+            elif stage is not None and self.selected_external_layer.anonymous:
+                used_ids = {lyr.identifier for lyr in stage.GetUsedLayers()}
+                if ident not in used_ids:
+                    self.selected_external_layer = None
         if self.live_update_chk.isChecked():
             if self.isVisible():
                 self._refresh()
@@ -217,6 +283,12 @@ class AsciiInspector(QWidget):
 
     def set_layer(self, layer: Optional[Sdf.Layer]):
         self.selected_external_layer = layer
+        if layer is not None and self._view_mode != "layer":
+            self._view_mode = "layer"
+            self.btn_mode_layer.blockSignals(True)
+            self.btn_mode_layer.setChecked(True)
+            self.btn_mode_layer.blockSignals(False)
+            self._last_rendered_key = None
         if self.isVisible():
             self._refresh()
         else:
@@ -225,14 +297,44 @@ class AsciiInspector(QWidget):
     def set_selected_external_layer(self, layer: Optional[Sdf.Layer]):
         self.set_layer(layer)
 
-    def _truncate_if_needed(self, text: str) -> str:
-        if len(text) > self.MAX_CHAR_COUNT:
-            truncated = text[: self.MAX_CHAR_COUNT]
-            banner = f"\n\n# ... [TRUNCATED: Output exceeded 500,000 characters ({len(text):,} total) to preserve UI responsiveness] ...\n"
-            return truncated + banner
-        return text
+    def _truncate_if_needed(self, text: str, max_chars: Optional[int] = None, header_warning: bool = False) -> Tuple[str, bool]:
+        limit = int(max_chars or self.MAX_CHAR_COUNT)
+        if len(text) > limit:
+            truncated = text[:limit]
+            notice = f"# ... [TRUNCATED: Output exceeded {limit:,} characters ({len(text):,} total) to preserve UI responsiveness] ..."
+            if header_warning:
+                return f"{notice}\n\n{truncated}\n\n{notice}\n", True
+            return f"{truncated}\n\n{notice}\n", True
+        return text, False
 
     def _refresh(self):
+        if self._view_mode == "composed":
+            if not self.current_stage:
+                if getattr(self, "_last_rendered_key", None) != ("__composed_none__", ""):
+                    self._last_rendered_key = ("__composed_none__", "")
+                    self.layer_label.setText("Composed Stage (none)")
+                    self.text_edit.setPlainText("# No composed stage available")
+                return
+            try:
+                flat_layer = self.current_stage.Flatten()
+                usda_text = flat_layer.ExportToString()
+                truncated, was_trunc = self._truncate_if_needed(
+                    usda_text,
+                    max_chars=self.MAX_COMPOSED_CHAR_COUNT,
+                    header_warning=True,
+                )
+                label = "Composed Stage (Truncated)" if was_trunc else "Composed Stage"
+                self.layer_label.setText(label)
+                key = (label, truncated)
+                if getattr(self, "_last_rendered_key", None) != key:
+                    self._last_rendered_key = key
+                    self.text_edit.setPlainText(truncated)
+            except Exception as e:
+                self._last_rendered_key = None
+                self.layer_label.setText("Composed Stage (Error)")
+                self.text_edit.setPlainText(f"# Error flattening composed stage: {e}")
+            return
+
         layer: Optional[Sdf.Layer] = self.selected_external_layer
         if not layer and self.current_node:
             layer = self.stage_cache.get_layer(self.current_node.id)
@@ -250,7 +352,7 @@ class AsciiInspector(QWidget):
         self.layer_label.setText(name)
         try:
             usda_text = layer.ExportToString()
-            truncated = self._truncate_if_needed(usda_text)
+            truncated, _was_trunc = self._truncate_if_needed(usda_text, max_chars=self.MAX_CHAR_COUNT)
             key = (name, truncated)
             if getattr(self, "_last_rendered_key", None) != key:
                 self._last_rendered_key = key

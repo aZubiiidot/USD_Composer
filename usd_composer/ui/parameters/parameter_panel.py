@@ -800,19 +800,46 @@ class ParameterPanel(QWidget):
     def _on_node_action_clicked(self, action_name: str):
         if not self.current_node:
             return
+        from PySide6.QtCore import QCoreApplication
         from usd_composer.core.busy_progress import busy_scope
 
         main_win = self.window()
         title = getattr(self.current_node, "nice_name", self.current_node.name)
         busy_label = f"{title}: {action_name.replace('_', ' ').title()}..."
+        ev = getattr(main_win, "evaluator", None)
+        cur_frame = float(
+            getattr(getattr(main_win, "transport_bar", None), "current_frame", 0.0) or 0.0
+        )
+        proj_path = getattr(getattr(main_win, "project", None), "file_path", None)
+
         with busy_scope(busy_label):
             stage = None
-            if hasattr(main_win, "evaluator"):
-                stage = main_win.evaluator.evaluate_to_node(self.current_node.id)
+            if ev is not None:
+                stage = ev.evaluate_to_node(self.current_node.id, time_code=cur_frame)
             success, msg = self.current_node.execute_action(
                 action_name,
-                {"stage": stage, "main_window": main_win, "panel": self},
+                {
+                    "stage": stage,
+                    "main_window": main_win,
+                    "panel": self,
+                    "evaluator": ev,
+                    "current_frame": cur_frame,
+                    "project_file_path": proj_path,
+                    "event_pump": QCoreApplication.processEvents,
+                },
             )
+
+        self._update_header_badges(self.current_node)
+        node_scene = getattr(getattr(main_win, "node_view", None), "node_scene", None) or getattr(
+            main_win, "shared_node_scene", None
+        )
+        if node_scene is not None and hasattr(node_scene, "sync_node_error_states"):
+            node_scene.sync_node_error_states()
+        sb = getattr(main_win, "status_bar", None)
+        if sb is not None:
+            first_line = str(msg or "").splitlines()[0] if msg else ("Done" if success else "Error")
+            sb.showMessage(f"{title}: {first_line}", 5000)
+
         if success:
             if action_name in ("reload_files", "trust_script"):
                 if action_name == "trust_script":

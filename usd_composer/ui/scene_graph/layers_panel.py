@@ -35,6 +35,8 @@ class SceneGraphLayers(QWidget):
         super().__init__(parent)
         self.stage: Optional[Usd.Stage] = None
         self._stage_cache = stage_cache or StageCache()
+        self._current_node_id: Optional[str] = None
+        self._user_pinned_layer_selection: bool = False
         self.setMinimumWidth(0)
 
         layout = QVBoxLayout(self)
@@ -129,10 +131,20 @@ class SceneGraphLayers(QWidget):
             return
         layer = item.data(0, Qt.UserRole)
         if layer:
+            self._user_pinned_layer_selection = True
             self.ascii_inspector.set_layer(layer)
             self.layer_selected.emit(layer)
 
     def set_selected_node(self, node):
+        new_nid = node.id if node is not None else None
+        if new_nid != self._current_node_id:
+            self._current_node_id = new_nid
+            self._user_pinned_layer_selection = False
+            self.tree.blockSignals(True)
+            try:
+                self.tree.clearSelection()
+            finally:
+                self.tree.blockSignals(False)
         self.ascii_inspector.set_selected_node(node)
 
     def set_stage(self, stage: Optional[Usd.Stage]):
@@ -357,7 +369,7 @@ class SceneGraphLayers(QWidget):
         else:
             root_item.setExpanded(True)
 
-        if prev_selected_keys:
+        if prev_selected_keys and self._user_pinned_layer_selection:
             restored_layer = None
 
             def restore_select(it: QTreeWidgetItem):

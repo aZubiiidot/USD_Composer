@@ -12,7 +12,7 @@ import os
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 _LOGGER = logging.getLogger(__name__)
-from pxr import Usd, Sdf, Kind
+from pxr import Usd, Sdf, Kind, Tf
 from usd_composer.core.expressions import ExpressionEngine
 from usd_composer.core.parameters import Parameter, ParamType
 from usd_composer.nodes.base import BaseNode, NodeAction, SocketDef, register_node
@@ -358,12 +358,83 @@ class ReferenceNode(BaseNode):
                 return entry0.get("refprimpath", "")
         return super().get_param_value(name, default, evaluate=evaluate)
 
+    def _compute_multi_input_specs(self) -> List[Tuple[str, str, str, int, str, str, bool]]:
+        """
+        Compute normalized `(src_id, src_name, raw_tpl, cnt, ref_mode, ref_p, group_under_container)`
+        for incoming `multi_inputs` connections without touching USD stages.
+        """
+        mi_primpath_tpl = str(self.get_param_value("multiinput_primpath", "/@sourcename") or "")
+        mi_count_default = max(1, int(self.get_param_value("multiinput_primcount", 1) or 1))
+        mi_refprim = self.get_param_value("multiinput_refprim", "Reference Automatically Chosen Primitive")
+        mi_refprimpath_default = str(self.get_param_value("multiinput_refprimpath", "") or "")
+        overrides = self.get_param_value("input_overrides", {}) or {}
+        if not isinstance(overrides, dict):
+            overrides = {}
+
+        meta = getattr(self, "_multi_input_meta", {}).get("multi_inputs", [])
+        graph = getattr(self, "graph", None)
+        if not meta and graph is not None:
+            meta = []
+            for conn in graph.get_incoming_connections(self.id):
+                if conn.target_input == "multi_inputs":
+                    src_node = graph.get_node(conn.source_node_id)
+                    meta.append(
+                        (conn.source_node_id, src_node.name if src_node else conn.source_node_id)
+                    )
+
+        total_inputs = len(meta)
+        specs: List[Tuple[str, str, str, int, str, str, bool]] = []
+        for m_idx, (src_id, src_name) in enumerate(meta):
+            ov = overrides.get(src_id, {}) if isinstance(overrides.get(src_id), dict) else {}
+            tpl = str(ov.get("primpath") or mi_primpath_tpl or "")
+            cnt = max(1, int(ov.get("primcount") or mi_count_default))
+            ref_p = str(ov.get("refprimpath") or mi_refprimpath_default or "")
+            ref_mode = "Reference Specific Primitive" if ov.get("refprimpath") else mi_refprim
+            has_source_tok = "@sourcename" in tpl
+            group_under_container = total_inputs > 1 and not has_source_tok
+            specs.append((src_id, src_name or f"input{m_idx + 1}", tpl, cnt, ref_mode, ref_p, group_under_container))
+        return specs
+
+    @staticmethod
+    def _sanitize_child_name(name: str, fallback: str = "input") -> str:
+        ident = Tf.MakeValidIdentifier(str(name or fallback))
+        return ident or fallback
+
     def get_target_prim_paths(self, evaluate: bool = True) -> List[str]:
         out: List[str] = []
+        if bool(self.get_param_value("multiinput_enable", True)):
+            cached_multi = getattr(self, "_last_multi_target_paths", None)
+            if cached_multi and not self.is_dirty and evaluate:
+                for p in cached_multi:
+                    if p and p not in out:
+                        out.append(p)
+            else:
+                specs = self._compute_multi_input_specs()
+                used_subpaths: Set[str] = set()
+                for m_idx, (_sid, src_name, tpl, cnt, _rm, _rp, group_under_container) in enumerate(specs):
+                    for c_idx in range(cnt):
+                        base = self._expand_path_tokens(tpl, sourcename=src_name, idx=c_idx, count=cnt)
+                        if not base:
+                            continue
+                        if group_under_container:
+                            slug = self._sanitize_child_name(src_name, f"input{m_idx + 1}")
+                            dest = f"{base}/{slug}"
+                            if dest in used_subpaths:
+                                dest = f"{base}/{slug}_{m_idx + 1}"
+                        else:
+                            dest = base
+                        used_subpaths.add(dest)
+                        if dest not in out:
+                            out.append(dest)
+
         entries = super().get_param_value("references", [], evaluate=False)
         if isinstance(entries, list):
             for entry in entries:
                 if not isinstance(entry, dict) or not entry.get("enable", True):
+                    continue
+                reftype = entry.get("reftype", "Reference File")
+                fp = str(entry.get("filepath", "") or "").strip()
+                if reftype in ("Reference File", "Payload File") and not fp:
                     continue
                 raw = str(entry.get("primpath", "/$OS") or "/$OS").strip()
                 if evaluate and "$" in raw:
@@ -372,9 +443,16 @@ class ReferenceNode(BaseNode):
                 if raw and raw not in out:
                     out.append(raw)
         if not out:
-            p = self.get_param_value("prim_path", "/$OS", evaluate=evaluate)
-            if p:
-                out.append(str(p).strip())
+            entries_raw = super().get_param_value("references", [], evaluate=False) or []
+            has_legacy_asset = bool(
+                entries_raw
+                and isinstance(entries_raw[0], dict)
+                and str(entries_raw[0].get("filepath", "") or "").strip()
+            )
+            if has_legacy_asset:
+                p = self.get_param_value("prim_path", "/$OS", evaluate=evaluate)
+                if p:
+                    out.append(str(p).strip())
         return out
 
     def from_dict(self, data: dict):
@@ -423,31 +501,54 @@ class ReferenceNode(BaseNode):
         return Sdf.Path.emptyPath
 
     @staticmethod
+    def _resolve_stage_target_paths(
+        src_stage: Optional[Usd.Stage],
+        ref_mode: str,
+        explicit_target: str,
+    ) -> List[Sdf.Path]:
+        """Resolve one or more valid target prim paths on `src_stage` without returning empty unresolved paths."""
+        if ref_mode == "Reference Specific Primitive":
+            rp = (explicit_target or "").strip()
+            if rp:
+                if not rp.startswith("/"):
+                    rp = "/" + rp
+                try:
+                    if Sdf.Path.IsValidPathString(rp):
+                        return [Sdf.Path(rp)]
+                except Exception as _exc:
+                    _LOGGER.debug("Invalid stage target path '%s': %s", rp, _exc)
+            return []
+
+        if src_stage is None:
+            return []
+
+        stage_children = [c for c in src_stage.GetPseudoRoot().GetChildren() if c.IsValid()]
+        src_root = src_stage.GetRootLayer()
+        has_root_dp = bool(src_root.defaultPrim) and src_stage.GetDefaultPrim().IsValid()
+
+        if ref_mode == "Reference Default Primitive":
+            if has_root_dp:
+                return [Sdf.Path.emptyPath]
+            return [c.GetPath() for c in stage_children]
+
+        # "Reference Automatically Chosen Primitive"
+        if len(stage_children) > 1:
+            return [c.GetPath() for c in stage_children]
+        if has_root_dp:
+            return [Sdf.Path.emptyPath]
+        if stage_children:
+            return [stage_children[0].GetPath()]
+        return []
+
+    @staticmethod
     def _resolve_stage_target_path(
         src_stage: Optional[Usd.Stage],
         ref_mode: str,
         explicit_target: str,
     ) -> Sdf.Path:
         """Resolves target Sdf.Path on an open composed Usd.Stage (1st input or multi-input)."""
-        if ref_mode == "Reference Specific Primitive" and explicit_target:
-            rp = explicit_target.strip()
-            if not rp.startswith("/"):
-                rp = "/" + rp
-            try:
-                if Sdf.Path.IsValidPathString(rp):
-                    return Sdf.Path(rp)
-            except Exception as _exc:
-                _LOGGER.debug("Invalid stage target path '%s': %s", rp, _exc)
-            return Sdf.Path.emptyPath
-
-        if src_stage is not None:
-            if src_stage.GetDefaultPrim().IsValid():
-                return Sdf.Path.emptyPath
-            if ref_mode == "Reference Automatically Chosen Primitive":
-                stage_children = [c for c in src_stage.GetPseudoRoot().GetChildren() if c.IsValid()]
-                if stage_children:
-                    return stage_children[0].GetPath()
-        return Sdf.Path.emptyPath
+        paths = ReferenceNode._resolve_stage_target_paths(src_stage, ref_mode, explicit_target)
+        return paths[0] if paths else Sdf.Path.emptyPath
 
     def _expand_path_tokens(
         self,
@@ -709,6 +810,7 @@ class ReferenceNode(BaseNode):
         # 1. Multi-input branch (2nd socket)
         multi_stages = inputs.get("multi_inputs", []) or []
         multi_meta = getattr(self, "_multi_input_meta", {}).get("multi_inputs", [])
+        self._last_multi_target_paths: List[str] = []
         if self.get_param_value("multiinput_enable", True) and multi_stages:
             mi_primpath_tpl = str(self.get_param_value("multiinput_primpath", "/@sourcename") or "")
             mi_action = self.get_param_value("multiinput_action", "Create New Primitives")
@@ -722,6 +824,8 @@ class ReferenceNode(BaseNode):
                 overrides = {}
 
             arc_kind = "payload" if "Payload" in mi_reftype else "reference"
+            valid_multi_count = sum(1 for st, _ in multi_stages if st is not None)
+            used_dest_paths: Set[str] = set()
 
             for m_idx, (src_stage, _src_layer) in enumerate(multi_stages):
                 if src_stage is None:
@@ -730,22 +834,69 @@ class ReferenceNode(BaseNode):
                     multi_meta[m_idx] if m_idx < len(multi_meta) else (f"input_{m_idx}", f"input{m_idx + 1}")
                 )
                 ov = overrides.get(src_id, {}) if isinstance(overrides.get(src_id), dict) else {}
-                tpl = ov.get("primpath") or mi_primpath_tpl
+                tpl = str(ov.get("primpath") or mi_primpath_tpl or "")
                 cnt = max(1, int(ov.get("primcount") or mi_count_default))
-                ref_p = ov.get("refprimpath") or mi_refprimpath_default
+                ref_p = str(ov.get("refprimpath") or mi_refprimpath_default or "")
                 ref_mode = "Reference Specific Primitive" if ov.get("refprimpath") else mi_refprim
 
                 src_root = src_stage.GetRootLayer()
-                target_sdf_path = self._resolve_stage_target_path(src_stage, ref_mode, ref_p)
+                target_sdf_paths = self._resolve_stage_target_paths(src_stage, ref_mode, ref_p)
+                if not target_sdf_paths:
+                    continue
+
+                has_source_tok = "@sourcename" in tpl
+                group_under_container = valid_multi_count > 1 and not has_source_tok
 
                 for c_idx in range(cnt):
-                    dest_path = self._expand_path_tokens(tpl, sourcename=src_name, idx=c_idx, count=cnt)
-                    prims = self._prepare_target_prims(stage, in_stage, dest_path, mi_action, parent_type, kind_token)
-                    for prim in prims:
-                        self._apply_preop(stage, prim, preop, cleared_prims)
-                        self._apply_arc(prim, arc_kind, src_root.identifier, target_sdf_path, None, refop, mi_inst)
-                        if mi_action == "Create New Primitives":
-                            self._apply_hierarchy_kinds(in_stage, prim, prim_kind_choice)
+                    base_dest = self._expand_path_tokens(tpl, sourcename=src_name, idx=c_idx, count=cnt)
+                    if not base_dest or base_dest == "/":
+                        continue
+
+                    if group_under_container:
+                        container_type = parent_type if parent_type != "None" else "Xform"
+                        container_prim = stage.DefinePrim(base_dest)
+                        if container_prim.IsValid() and not container_prim.GetTypeName():
+                            container_prim.SetTypeName(container_type)
+                        slug = self._sanitize_child_name(src_name, f"input{m_idx + 1}")
+                        input_dest = f"{base_dest}/{slug}"
+                        if input_dest in used_dest_paths:
+                            input_dest = f"{base_dest}/{slug}_{m_idx + 1}"
+                    else:
+                        input_dest = base_dest
+                    used_dest_paths.add(input_dest)
+
+                    if len(target_sdf_paths) > 1:
+                        # Preserve all root sibling prims under an Xform wrapper container
+                        wrap_type = parent_type if parent_type != "None" else "Xform"
+                        wrap_prim = stage.DefinePrim(input_dest)
+                        if wrap_prim.IsValid() and not wrap_prim.GetTypeName():
+                            wrap_prim.SetTypeName(wrap_type)
+                        for s_idx, t_path in enumerate(target_sdf_paths):
+                            child_name = self._sanitize_child_name(t_path.name, f"prim_{s_idx + 1}")
+                            child_dest = f"{input_dest}/{child_name}"
+                            if child_dest in used_dest_paths:
+                                child_dest = f"{input_dest}/{child_name}_{s_idx + 1}"
+                            used_dest_paths.add(child_dest)
+                            prims = self._prepare_target_prims(stage, in_stage, child_dest, mi_action, parent_type, kind_token)
+                            for prim in prims:
+                                self._apply_preop(stage, prim, preop, cleared_prims)
+                                self._apply_arc(prim, arc_kind, src_root.identifier, t_path, None, refop, mi_inst)
+                                if mi_action == "Create New Primitives":
+                                    self._apply_hierarchy_kinds(in_stage, prim, prim_kind_choice)
+                                p_str = prim.GetPath().pathString
+                                if p_str not in self._last_multi_target_paths:
+                                    self._last_multi_target_paths.append(p_str)
+                    else:
+                        t_path = target_sdf_paths[0]
+                        prims = self._prepare_target_prims(stage, in_stage, input_dest, mi_action, parent_type, kind_token)
+                        for prim in prims:
+                            self._apply_preop(stage, prim, preop, cleared_prims)
+                            self._apply_arc(prim, arc_kind, src_root.identifier, t_path, None, refop, mi_inst)
+                            if mi_action == "Create New Primitives":
+                                self._apply_hierarchy_kinds(in_stage, prim, prim_kind_choice)
+                            p_str = prim.GetPath().pathString
+                            if p_str not in self._last_multi_target_paths:
+                                self._last_multi_target_paths.append(p_str)
 
         # 2. File and Internal References (Multiparm entries)
         entries = self.get_param_value("references", []) or []
@@ -772,9 +923,6 @@ class ReferenceNode(BaseNode):
             is_file_arc = reftype in ("Reference File", "Payload File")
             if is_file_arc:
                 if not filepath:
-                    for c_idx in range(count):
-                        dest_path = self._expand_path_tokens(raw_primpath, idx=c_idx, count=count)
-                        self._prepare_target_prims(stage, in_stage, dest_path, action, parent_type, kind_token)
                     continue
 
                 norm_pat = filepath.replace("\\", "/")
@@ -824,4 +972,5 @@ class ReferenceNode(BaseNode):
                         if action == "Create New Primitives":
                             self._apply_hierarchy_kinds(in_stage, prim, prim_kind_choice)
 
+        self.ensure_default_prim(stage)
         return stage, layer
