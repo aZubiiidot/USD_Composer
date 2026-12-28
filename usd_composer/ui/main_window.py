@@ -799,8 +799,18 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
     def apply_preferences(self, initial_startup: bool = False):
         """Applies user preferences from PreferencesManager to undo stack, node scene, and viewports."""
         from usd_composer.core.preferences import PreferencesManager, apply_runtime_preferences
+        from usd_composer.renderer.textures import TextureManager
+        prev_tex_caps = (
+            int(getattr(TextureManager, "VIEWPORT_MAX_DIM", 2048) or 2048),
+            int(getattr(TextureManager, "DDS_SIDECAR_MAX_DIM", 2048) or 0),
+        )
         prefs = PreferencesManager.get_instance()
         apply_runtime_preferences(prefs)
+        cur_tex_caps = (
+            int(getattr(TextureManager, "VIEWPORT_MAX_DIM", 2048) or 2048),
+            int(getattr(TextureManager, "DDS_SIDECAR_MAX_DIM", 2048) or 0),
+        )
+        tex_caps_changed = (not initial_startup) and (prev_tex_caps != cur_tex_caps)
         self.undo_stack.setUndoLimit(max(10, int(prefs.get("general.undo_limit", 100) or 100)))
         ws = str(prefs.get("general.wire_style", "rounded") or "rounded")
         if hasattr(self.shared_node_scene, "set_wire_style"):
@@ -881,6 +891,12 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
                 vp.pathtracer.rtx_denoiser_mode = d_mode
                 vp.pathtracer.rtx_enable_denoiser = (d_mode != "off")
                 vp.pathtracer.reset_accumulation()
+            if tex_caps_changed:
+                vp._scene_dirty = True
+                if hasattr(vp.renderer, "invalidate_material_ssbo"):
+                    vp.renderer.invalidate_material_ssbo(clear_gpu=False)
+                if hasattr(vp, "pathtracer") and vp.pathtracer is not None and hasattr(vp.pathtracer, "mark_scene_dirty"):
+                    vp.pathtracer.mark_scene_dirty()
             if hasattr(vp, "sync_ui_from_renderer"):
                 vp.sync_ui_from_renderer()
             elif getattr(vp, "display_panel", None) is not None:
@@ -1208,7 +1224,7 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
                     vp.btn_guide.setChecked(bool(vp_st["purpose_guide"]))
                 if hasattr(vp, "sync_ui_from_renderer"):
                     vp.sync_ui_from_renderer()
-                elif hasattr(vp, "light_combo") and "lighting_mode" in vp_st:
+                elif getattr(vp, "light_combo", None) is not None and "lighting_mode" in vp_st:
                     vp.light_combo.setCurrentText(str(vp_st["lighting_mode"]))
             vp.update()
 

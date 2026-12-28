@@ -5880,42 +5880,7 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
 
         # Draw bounding box(es) if show_bboxes is enabled (batched VBO)
         if self.show_bboxes:
-            GL.glEnable(GL.GL_DEPTH_TEST)
-            norm_boxes, sel_boxes = [], []
-            for b in self.batches:
-                if b.purpose not in self.active_purposes:
-                    continue
-                if is_prim_selected(b.prim_path):
-                    sel_boxes.append((b.world_bbox_min, b.world_bbox_max))
-                else:
-                    norm_boxes.append((b.world_bbox_min, b.world_bbox_max))
-            if norm_boxes:
-                self._draw_bboxes_batched(norm_boxes, proj_arr, view_arr, (0.50, 0.52, 0.55), 1.2)
-            if sel_boxes:
-                self._draw_bboxes_batched(sel_boxes, proj_arr, view_arr, (1.0, 0.75, 0.25), 1.5)
-
-            if selected_set:
-                group_boxes = []
-                for target in selected_set:
-                    matching_batches = [
-                        b for b in self.batches
-                        if b.purpose in self.active_purposes
-                        and (b.prim_path == target or b.prim_path.startswith(target + "/"))
-                    ]
-                    if matching_batches and (len(matching_batches) > 1 or matching_batches[0].prim_path != target):
-                        sel_min = Gf.Vec3d(
-                            min(b.world_bbox_min[0] for b in matching_batches),
-                            min(b.world_bbox_min[1] for b in matching_batches),
-                            min(b.world_bbox_min[2] for b in matching_batches),
-                        )
-                        sel_max = Gf.Vec3d(
-                            max(b.world_bbox_max[0] for b in matching_batches),
-                            max(b.world_bbox_max[1] for b in matching_batches),
-                            max(b.world_bbox_max[2] for b in matching_batches),
-                        )
-                        group_boxes.append((sel_min, sel_max))
-                if group_boxes:
-                    self._draw_bboxes_batched(group_boxes, proj_arr, view_arr, (1.0, 0.82, 0.20), 1.8)
+            self._draw_scene_bboxes(selected_set, is_prim_selected, proj_arr, view_arr)
 
         # Draw light & skeleton visualizers in wireframe (Core VAO)
         self._draw_light_batches_wireframe(
@@ -5923,6 +5888,93 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             view_arr=view_arr,
             is_prim_selected=is_prim_selected,
         )
+
+    def _draw_scene_bboxes(
+        self,
+        selected_set: Set[str],
+        is_prim_selected,
+        proj_arr: np.ndarray,
+        view_arr: np.ndarray,
+    ):
+        """Draws batched AABBs for scene primitives and multi-prim selected hierarchy groups."""
+        GL.glDisable(GL.GL_BLEND)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDepthFunc(GL.GL_LEQUAL)
+        norm_boxes, sel_boxes = [], []
+        for b in self.batches:
+            if b.purpose not in self.active_purposes:
+                continue
+            if is_prim_selected(b.prim_path):
+                sel_boxes.append((b.world_bbox_min, b.world_bbox_max))
+            else:
+                norm_boxes.append((b.world_bbox_min, b.world_bbox_max))
+        if norm_boxes:
+            self._draw_bboxes_batched(norm_boxes, proj_arr, view_arr, (0.50, 0.52, 0.55), 1.2)
+        if sel_boxes:
+            self._draw_bboxes_batched(sel_boxes, proj_arr, view_arr, (1.0, 0.75, 0.25), 1.5)
+
+        if selected_set:
+            group_boxes = []
+            for target in selected_set:
+                matching_batches = [
+                    b for b in self.batches
+                    if b.purpose in self.active_purposes
+                    and (b.prim_path == target or b.prim_path.startswith(target + "/"))
+                ]
+                if matching_batches and (len(matching_batches) > 1 or matching_batches[0].prim_path != target):
+                    sel_min = Gf.Vec3d(
+                        min(b.world_bbox_min[0] for b in matching_batches),
+                        min(b.world_bbox_min[1] for b in matching_batches),
+                        min(b.world_bbox_min[2] for b in matching_batches),
+                    )
+                    sel_max = Gf.Vec3d(
+                        max(b.world_bbox_max[0] for b in matching_batches),
+                        max(b.world_bbox_max[1] for b in matching_batches),
+                        max(b.world_bbox_max[2] for b in matching_batches),
+                    )
+                    group_boxes.append((sel_min, sel_max))
+            if group_boxes:
+                self._draw_bboxes_batched(group_boxes, proj_arr, view_arr, (1.0, 0.82, 0.20), 1.8)
+
+    def render_bboxes_overlay(
+        self,
+        view_mat: Gf.Matrix4d,
+        proj_mat: Gf.Matrix4d,
+        selected_prim_path: Any = None,
+        viewport_width: int = 0,
+        viewport_height: int = 0,
+        target_fbo: Optional[int] = None,
+        viewport_rect: Optional[Tuple[int, int, int, int]] = None,
+    ):
+        """Renders primitive bounding box overlays in Render modes (RTX / Path Tracer)."""
+        if not getattr(self, "show_bboxes", False) or not self.batches:
+            return
+        if target_fbo is not None:
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, target_fbo)
+        if viewport_rect is not None:
+            GL.glViewport(int(viewport_rect[0]), int(viewport_rect[1]), max(1, int(viewport_rect[2])), max(1, int(viewport_rect[3])))
+        elif viewport_width > 0 and viewport_height > 0:
+            GL.glViewport(0, 0, int(viewport_width), int(viewport_height))
+
+        if isinstance(selected_prim_path, (set, list, tuple)):
+            selected_set = {p for p in selected_prim_path if p}
+        elif selected_prim_path:
+            selected_set = {selected_prim_path}
+        else:
+            selected_set = set()
+        selected_prefixes = [p.rstrip("/") + "/" for p in selected_set]
+        show_sel = bool(getattr(self, "show_selection_highlight", True))
+
+        def _is_sel(path: str) -> bool:
+            if not show_sel or not selected_set:
+                return False
+            if path in selected_set:
+                return True
+            return any(path.startswith(pref) for pref in selected_prefixes)
+
+        view_arr = np.array(view_mat, dtype=np.float32).flatten()
+        proj_arr = np.array(proj_mat, dtype=np.float32).flatten()
+        self._draw_scene_bboxes(selected_set, _is_sel, proj_arr, view_arr)
 
         # Draw GeomModelAPI wireframe modes ('bounds' and 'origin') via Core VAO
         if self.show_meshes and self.draw_mode_wire_batches and self.wire_shader.is_valid:
@@ -6171,8 +6223,10 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         target_fbo: Optional[int] = None,
         viewport_rect: Optional[Tuple[int, int, int, int]] = None,
     ):
-        """Renders light and camera wireframe overlays in Render modes (RTX / Path Tracer)."""
-        if not self.light_batches or not self.show_lights:
+        """Renders light, camera, and skeleton wireframe overlays in Render modes (RTX / Path Tracer)."""
+        want_lights = bool(getattr(self, "show_lights", True))
+        want_skel = bool(getattr(self, "show_skeletons", False))
+        if not self.light_batches or (not want_lights and not want_skel):
             return
         if target_fbo is not None:
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, target_fbo)
@@ -6202,8 +6256,8 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
             proj_arr=proj_arr,
             view_arr=view_arr,
             is_prim_selected=_is_sel,
-            include_lights_and_cameras=True,
-            include_skeletons=False,
+            include_lights_and_cameras=want_lights,
+            include_skeletons=want_skel,
             depth_test=True,
         )
 

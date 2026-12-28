@@ -66,7 +66,7 @@ struct __align__(16) UcMdlTexHandler {
     const UcMdlLightProfileEntry*     light_profiles;        // Array indexed by 1-based MDL light_profile_idx
     const UcMdlBsdfMeasurementEntry*  bsdf_measurements;     // Array indexed by 1-based MDL bsdf_measurement_idx
     uint32_t                          num_bsdf_measurements; // Count including sentinel slot 0
-    uint32_t                          pad1;
+    uint32_t                          disable_textures;      // 1 when Viewport Show -> Textures is off
 };
 
 struct __align__(16) UcMdlMaterialRecord {

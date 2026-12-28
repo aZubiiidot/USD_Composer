@@ -1571,6 +1571,19 @@ bool OptixSceneManager::render_frame(
     }
 
     cudaStream_t st = session_->ctx_state().stream();
+    if (has_mdl_tex_handler_ && d_mdl_tex_handler_) {
+        const uint32_t want_dis_tex = (lp.show_textures == 0u) ? 1u : 0u;
+        if (host_mdl_tex_handler_.disable_textures != want_dis_tex) {
+            host_mdl_tex_handler_.disable_textures = want_dis_tex;
+            cudaMemcpyAsync(
+                reinterpret_cast<void*>(d_mdl_tex_handler_),
+                &host_mdl_tex_handler_,
+                sizeof(UcMdlTexHandler),
+                cudaMemcpyHostToDevice,
+                st
+            );
+        }
+    }
     if (!upload_lights_and_cdf(host_lights, st, out_error)) {
         unmap_all_read_gl_texs();
         return false;

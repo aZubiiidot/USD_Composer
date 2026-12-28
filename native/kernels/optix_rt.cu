@@ -123,7 +123,7 @@ __forceinline__ __device__ int resolve_optix_udim_slot(int slot, float2& in_out_
 }
 
 __forceinline__ __device__ bool has_tex_slot(int slot) {
-    return (slot >= 0) || (slot <= -1000);
+    return (params.show_textures != 0u) && ((slot >= 0) || (slot <= -1000));
 }
 
 __forceinline__ __device__ float3 sample_diff_tex(int slot, float2 uv) {
@@ -499,7 +499,7 @@ __forceinline__ __device__ bool trace_closest(
     const float3& ro, const float3& rd,
     float& hit_t, uint32_t& hit_tri, float2& bary, uint32_t& inst_id, uint32_t& proto_id
 ) {
-    if (params.traversable == 0ULL) return false;
+    if (params.show_meshes == 0u || params.traversable == 0ULL) return false;
     uint32_t p0 = __float_as_uint(-1.0f);
     uint32_t p1 = 0u, p2 = 0u, p3 = 0u, p4 = 0u, p5 = 0u;
     optixTraverse(
@@ -525,7 +525,7 @@ __forceinline__ __device__ bool trace_closest(
 }
 
 __forceinline__ __device__ float3 trace_shadow(const float3& ro, const float3& rd, float max_t) {
-    if (params.enable_shadows == 0 || params.traversable == 0ULL) return make_float3(1.0f, 1.0f, 1.0f);
+    if (params.show_meshes == 0u || params.enable_shadows == 0 || params.traversable == 0ULL) return make_float3(1.0f, 1.0f, 1.0f);
     uint32_t p0 = __float_as_uint(1.0f);
     uint32_t p1 = __float_as_uint(1.0f);
     uint32_t p2 = __float_as_uint(1.0f);
@@ -2410,6 +2410,9 @@ __forceinline__ __device__ float eval_cutout_opacity(
         if (mdl_rec.cutout_idx < 0) {
             return clampf(mdl_rec.cutout_const, 0.0f, 1.0f);
         }
+        if (params.show_textures == 0u && mdl_rec.cutout_tex_idx > 0) {
+            return 1.0f;
+        }
         if (params.mdl_tex_handler != nullptr) {
             const float w = 1.0f - bc.x - bc.y;
             const uint32_t i0 = tri * 3u;
@@ -2419,7 +2422,8 @@ __forceinline__ __device__ float eval_cutout_opacity(
             );
 
             // Fast path: direct 2D texture lookup cutout on UV0 (skips Shading_state_material & optixDirectCall)
-            if (mdl_rec.cutout_tex_idx > 0
+            if (params.show_textures != 0u
+                && mdl_rec.cutout_tex_idx > 0
                 && static_cast<uint32_t>(mdl_rec.cutout_tex_idx) < params.mdl_tex_handler->num_mdl_textures
                 && params.mdl_tex_handler->mdl_textures != nullptr) {
                 const uc_optix::UcMdlTextureEntry& te = params.mdl_tex_handler->mdl_textures[mdl_rec.cutout_tex_idx];

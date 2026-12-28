@@ -14,7 +14,7 @@ from OpenGL import GL
 _LOGGER = logging.getLogger(__name__)
 
 from usd_composer.core.color_manager import ColorManager
-from usd_composer.renderer.textures import TextureManager
+from usd_composer.renderer.textures import TextureManager, _current_gl_ctx_id
 from usd_composer.renderer.shaders.pathtracer_shader import (
     PathTracerShader,
     AtrousDenoiseShader,
@@ -1111,6 +1111,8 @@ class GPUPathTracer:
             tuple(round(float(x), 4) for x in (getattr(gl_renderer, "dome_color", (1.0, 1.0, 1.0)))),
             getattr(gl_renderer, "dome_rotation_mat", np.eye(3)).tobytes(),
             bool(getattr(gl_renderer, "show_dome_background", False)),
+            bool(getattr(gl_renderer, "show_textures", True)),
+            bool(getattr(gl_renderer, "show_meshes", True)),
             tuple(
                 (
                     getattr(l, "light_type", "distant"),
@@ -1317,7 +1319,9 @@ class GPUPathTracer:
         if vaos is None:
             vaos = {}
             self._quad_vaos = vaos
-        vao = vaos.get(int(attrib_pos), 0)
+        ctx_id = int(_current_gl_ctx_id())
+        vao_key = (ctx_id, int(attrib_pos))
+        vao = vaos.get(vao_key, 0)
         if not vao:
             vao = int(GL.glGenVertexArrays(1))
             GL.glBindVertexArray(vao)
@@ -1326,7 +1330,7 @@ class GPUPathTracer:
             GL.glVertexAttribPointer(attrib_pos, 2, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
             GL.glBindVertexArray(0)
             GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
-            vaos[int(attrib_pos)] = vao
+            vaos[vao_key] = vao
         GL.glBindVertexArray(vao)
         GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
         GL.glBindVertexArray(0)
@@ -2922,7 +2926,12 @@ class GPUPathTracer:
         self._destroy_fbos()
         vaos = getattr(self, "_quad_vaos", None)
         if vaos:
-            vao_list = [int(v) for v in vaos.values() if v]
+            cur_ctx = int(_current_gl_ctx_id())
+            vao_list = [
+                int(v)
+                for k, v in vaos.items()
+                if v and (not isinstance(k, tuple) or k[0] == cur_ctx or cur_ctx == 0)
+            ]
             if vao_list:
                 try:
                     GL.glDeleteVertexArrays(len(vao_list), vao_list)

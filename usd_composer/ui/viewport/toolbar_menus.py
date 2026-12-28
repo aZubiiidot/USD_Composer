@@ -1052,6 +1052,11 @@ class ToolbarMenusMixin:
                             panel.chk_filmgate.blockSignals(True)
                             panel.chk_filmgate.setChecked(bool(checked))
                             panel.chk_filmgate.blockSignals(False)
+                    elif lbl_name in ("Textures", "Meshes"):
+                        if hasattr(self.renderer, "reset_taa_history"):
+                            self.renderer.reset_taa_history()
+                        if hasattr(self, "pathtracer") and self.pathtracer is not None:
+                            self.pathtracer.reset_accumulation()
                     self.update()
                 return on_toggled
 

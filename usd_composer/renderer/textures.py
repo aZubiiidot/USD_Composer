@@ -157,6 +157,115 @@ class TextureManager:
             _LOGGER.debug("_GridTextTextureCache.clear_context failed: %s", _exc)
 
     @classmethod
+    def invalidate_resolution_caches(cls) -> None:
+        """Invalidates CPU probe/dimension caches after resolution cap changes (safe outside GL)."""
+        cls._probe_cache.clear()
+        cls._source_dim_cache.clear()
+        with cls._dds_prewarm_lock:
+            cls._dds_prewarm_seen.clear()
+
+    @classmethod
+    def _probe_source_dimensions(cls, src_path: str) -> Optional[Tuple[int, int]]:
+        """Reads source image (width, height) from header only, cached in memory by file stat key."""
+        if not src_path:
+            return None
+        norm_p = os.path.normpath(os.path.abspath(src_path))
+        try:
+            st = os.stat(norm_p)
+            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+            stat_key = (norm_p, mtime_ns, int(st.st_size))
+        except Exception:
+            return None
+        cached = cls._source_dim_cache.get(stat_key)
+        if cached is not None:
+            return cached
+        dims: Optional[Tuple[int, int]] = None
+        try:
+            import OpenImageIO as oiio
+            inp = oiio.ImageInput.open(norm_p)
+            if inp:
+                spec = inp.spec()
+                w, h = int(spec.width), int(spec.height)
+                inp.close()
+                if w > 0 and h > 0:
+                    dims = (w, h)
+        except Exception:
+            dims = None
+        if dims is None:
+            try:
+                from PIL import Image
+                with Image.open(norm_p) as im:
+                    w, h = im.size
+                    if w > 0 and h > 0:
+                        dims = (int(w), int(h))
+            except Exception as _exc:
+                _LOGGER.debug("PIL source dimension probe failed for %s: %s", norm_p, _exc)
+        if dims is not None:
+            if len(cls._source_dim_cache) > 4096:
+                cls._source_dim_cache.clear()
+            cls._source_dim_cache[stat_key] = dims
+        return dims
+
+    @classmethod
+    def _dds_target_dim_for_source(cls, src_w: int, src_h: int, max_dim: int) -> Tuple[int, int]:
+        """Computes 4px-aligned target DDS dimensions matching _decode_image_for_dds."""
+        w0 = max(1, int(src_w))
+        h0 = max(1, int(src_h))
+        if max_dim > 0 and max(w0, h0) > max_dim:
+            if w0 >= h0:
+                tw = max(4, (max_dim // 4) * 4)
+                th = max(4, (max(4, int(round(h0 * (tw / float(w0))))) // 4) * 4)
+            else:
+                th = max(4, (max_dim // 4) * 4)
+                tw = max(4, (max(4, int(round(w0 * (th / float(h0))))) // 4) * 4)
+            return (tw, th)
+        return (max(4, (w0 // 4) * 4), max(4, (h0 // 4) * 4))
+
+    @classmethod
+    def is_dds_fresh_for_cap(
+        cls,
+        dds_path: str,
+        src_path: str,
+        allowed_dxgi: Tuple[int, ...] = (80, 83, 98, 99),
+        src_mtime: Optional[float] = None,
+    ) -> Optional[bool]:
+        """Returns True if dds_path matches mtime, DXGI, and DDS_SIDECAR_MAX_DIM; False if different DXGI; else None."""
+        if not dds_path or not os.path.isfile(dds_path):
+            return None
+        try:
+            from usd_composer.renderer import usd_composer_native as _native
+            if not hasattr(_native, "dds_probe_header"):
+                return None
+            if src_mtime is None:
+                src_mtime = float(os.stat(src_path).st_mtime)
+            if float(os.stat(dds_path).st_mtime) < float(src_mtime) - 1e-3:
+                return None
+            hdr = _native.dds_probe_header(dds_path)
+            if not hdr.get("valid"):
+                return None
+            if int(hdr.get("dxgi_format", 0)) not in allowed_dxgi:
+                return False
+            dds_w = int(hdr.get("width", 0) or 0)
+            dds_h = int(hdr.get("height", 0) or 0)
+            if dds_w <= 0 or dds_h <= 0:
+                return None
+            cap_dim = int(getattr(cls, "DDS_SIDECAR_MAX_DIM", 2048) or 0)
+            if cap_dim < 0:
+                cap_dim = 0
+            # Fast perf guard: skip opening source image when sidecar already hits the requested cap.
+            if cap_dim > 0 and max(dds_w, dds_h) >= (cap_dim - 4):
+                return True
+            src_dims = cls._probe_source_dimensions(src_path)
+            if src_dims is not None:
+                target_w, target_h = cls._dds_target_dim_for_source(src_dims[0], src_dims[1], cap_dim)
+                if dds_w < (target_w - 4) or dds_h < (target_h - 4):
+                    return None
+            return True
+        except Exception as _exc:
+            _LOGGER.debug("DDS cap freshness probe failed for %s: %s", dds_path, _exc)
+            return None
+
+    @classmethod
     def clear_context_arrays(cls, ctx_token: Optional[int] = None) -> int:
         """Deletes scene 2D/Array textures for the specified (or current) GL context while keeping Dome/LUT/HUD caches."""
         if ctx_token is None:
@@ -255,6 +364,7 @@ class TextureManager:
         cls._ocio_lut_gl_cache.clear()
         cls._bc_caps_cache.clear()
         cls._probe_cache.clear()
+        cls._source_dim_cache.clear()
         with cls._hdr_cpu_lock:
             cls._hdr_cpu_cache.clear()
         _HGLRC_ACTIVE_TOKEN.clear()
@@ -750,15 +860,27 @@ class TextureManager:
         norm_path = os.path.normpath(os.path.abspath(file_path))
         ctx_id = _current_gl_ctx_id()
         ctx_key = (ctx_id, norm_path)
+        cur_cap = int(getattr(cls, "VIEWPORT_MAX_DIM", 2048) or 2048)
+        cur_dds_cap = int(getattr(cls, "DDS_SIDECAR_MAX_DIM", 2048) or 0)
         if ctx_key in cls._cache:
             tid = cls._cache[ctx_key]
+            meta = cls._cache_meta.get(ctx_key) or {}
+            cap_match = (
+                meta.get("viewport_cap", cur_cap) == cur_cap
+                and meta.get("dds_cap", cur_dds_cap) == cur_dds_cap
+            )
             try:
-                if GL.glIsTexture(tid):
+                if cap_match and GL.glIsTexture(tid):
                     return tid
             except Exception as _exc:
                 _LOGGER.debug("glIsTexture check failed for get_texture: %s", _exc)
             cls._cache.pop(ctx_key, None)
             cls._cache_meta.pop(ctx_key, None)
+            if not cap_match and tid:
+                try:
+                    GL.glDeleteTextures([int(tid)])
+                except Exception as _exc:
+                    _LOGGER.debug("glDeleteTextures cap-stale failed: %s", _exc)
 
         ext = os.path.splitext(norm_path)[1].lower()
         is_hdr_ext = ext in (".exr", ".hdr", ".hdri", ".tx")
@@ -772,14 +894,8 @@ class TextureManager:
                     dds_p = norm_path
                 elif hasattr(_native, "dds_probe_header"):
                     sidecar_cand = cls.get_sidecar_dds_path(norm_path)
-                    if os.path.isfile(sidecar_cand):
-                        try:
-                            if os.stat(sidecar_cand).st_mtime >= os.stat(norm_path).st_mtime:
-                                hdr = _native.dds_probe_header(sidecar_cand)
-                                if hdr.get("valid") and int(hdr.get("dxgi_format", 0)) in (80, 83, 98, 99):
-                                    dds_p = sidecar_cand
-                        except Exception:
-                            dds_p = None
+                    if cls.is_dds_fresh_for_cap(sidecar_cand, norm_path, allowed_dxgi=(80, 83, 98, 99)) is True:
+                        dds_p = sidecar_cand
                 if not dds_p:
                     _w_p, _h_p, nch_p, is_f_p = cls.probe_image_info(norm_path)
                     if not is_f_p:
@@ -838,6 +954,8 @@ class TextureManager:
                                 "is_bc5": bool(bc_fmt == 0x8DBD),
                                 "is_bc4": bool(bc_fmt == 0x8DBB),
                                 "dxgi_format": int(dxgi_fmt),
+                                "viewport_cap": cur_cap,
+                                "dds_cap": cur_dds_cap,
                             }
                             return tex_id
                         GL.glDeleteTextures([tex_id])
@@ -942,7 +1060,13 @@ class TextureManager:
 
             GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
             cls._cache[ctx_key] = tex_id
-            cls._cache_meta[ctx_key] = {"is_bc5": False, "is_bc4": False, "dxgi_format": 0}
+            cls._cache_meta[ctx_key] = {
+                "is_bc5": False,
+                "is_bc4": False,
+                "dxgi_format": 0,
+                "viewport_cap": cur_cap,
+                "dds_cap": cur_dds_cap,
+            }
             return tex_id
         except Exception as e:
             print(f"[TextureManager GL Upload Error] '{file_path}': {e}")
@@ -1022,6 +1146,7 @@ class TextureManager:
     AUTO_GENERATE_DDS_SIDECARS: bool = True
     ENABLE_BLOCK_COMPRESSION: bool = True
     _probe_cache: Dict[str, Tuple[int, int, int, bool]] = {}
+    _source_dim_cache: Dict[Tuple[str, int, int], Tuple[int, int]] = {}
     _bc_caps_cache: Dict[int, Tuple[bool, bool]] = {}
     _fallback_tex_cache_dir: Optional[str] = None
     last_array_upload_stats: Dict[str, Any] = {}
@@ -1243,18 +1368,13 @@ class TextureManager:
         fallback_path = cls._get_fallback_dds_path(norm_src, role)
 
         def _is_matching_fresh_dds(cand_path: str) -> Optional[bool]:
-            """Returns True if cand is fresh with matching DXGI, False if fresh with DIFFERENT valid DXGI, else None."""
-            if not os.path.isfile(cand_path):
-                return None
-            try:
-                if os.stat(cand_path).st_mtime < src_mtime:
-                    return None
-                hdr = _native.dds_probe_header(cand_path)
-                if not hdr.get("valid"):
-                    return None
-                return int(hdr.get("dxgi_format", 0)) in allowed_dxgi
-            except Exception:
-                return None
+            """Returns True if cand is fresh with matching DXGI and cap, False if DIFFERENT valid DXGI, else None."""
+            return cls.is_dds_fresh_for_cap(
+                cand_path,
+                norm_src,
+                allowed_dxgi=allowed_dxgi,
+                src_mtime=src_mtime,
+            )
 
         with cls._get_dds_lock(norm_src):
             for cand in (sidecar_path, role_sidecar_path, fallback_path):
@@ -1284,6 +1404,7 @@ class TextureManager:
                             os.makedirs(os.path.dirname(target_dds), exist_ok=True)
                         ok = bool(_native.dds_encode_to_file(target_dds, pixels, fmt_mode, bake_srgb, True))
                         if ok and os.path.isfile(target_dds):
+                            cls._probe_cache.pop(norm_src, None)
                             if target_dds == fallback_path:
                                 _LOGGER.warning(
                                     "DDS sidecar redirected to fallback cache %s (source directory %s not writable)",
@@ -1502,13 +1623,18 @@ class TextureManager:
         res = (64, 64, 4, False)
         if os.path.exists(norm_p):
             ext = os.path.splitext(norm_p)[1].lower()
-            # Fast 148B DDS header probe for .dds or fresh sidecar .dds
+            # Fast 148B DDS header probe for .dds or cap-fresh sidecar .dds
             try:
                 from usd_composer.renderer import usd_composer_native as _native
                 if hasattr(_native, "dds_probe_header"):
                     dds_cand = norm_p if ext == ".dds" else cls.get_sidecar_dds_path(norm_p)
                     if os.path.isfile(dds_cand):
-                        if ext == ".dds" or os.stat(dds_cand).st_mtime >= os.stat(norm_p).st_mtime:
+                        is_fresh_dds = (
+                            True
+                            if ext == ".dds"
+                            else (cls.is_dds_fresh_for_cap(dds_cand, norm_p, allowed_dxgi=(80, 83, 98, 99)) is True)
+                        )
+                        if is_fresh_dds:
                             hdr = _native.dds_probe_header(dds_cand)
                             if hdr.get("valid"):
                                 fmt = int(hdr.get("dxgi_format", 0))

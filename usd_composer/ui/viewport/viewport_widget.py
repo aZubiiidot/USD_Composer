@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QWheelEvent,
     QKeyEvent,
     QSurfaceFormat,
+    QOpenGLContext,
     QPainter,
     QColor,
     QPen,
@@ -534,6 +535,9 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
             _LOGGER.debug("resizeGL glViewport failed: %s", _exc)
 
     def paintGL(self):
+        ctx = self.context()
+        if ctx is not None and ctx.isValid() and QOpenGLContext.currentContext() is not ctx:
+            self.makeCurrent()
         t_frame_start = time.perf_counter()
         if self._scene_dirty:
             self.renderer.rebuild_from_stage(self.stage, self.current_time)
@@ -644,13 +648,6 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                 proj_mat_render[3, 0] = float(proj_mat_render[3, 0]) + jx_ndc
                 proj_mat_render[3, 1] = float(proj_mat_render[3, 1]) + jy_ndc
 
-        if use_pt_now:
-            try:
-                self.renderer.draw_dome_background(view_mat, proj_mat)
-            except Exception as e:
-                print(f"[Viewport Dome Sky Warning]: {e}")
-            self._draw_grid(view_mat, proj_mat)
-
         more_samples = False
         bvh_building_now = False
         try:
@@ -697,7 +694,29 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                 )
                 bvh_building_now = bool(self.pathtracer.is_bvh_building())
                 if not bvh_building_now:
-                    if sel_paths:
+                    GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, int(frame_fbo))
+                    if display_rect is not None:
+                        GL.glViewport(
+                            int(display_rect[0]),
+                            int(display_rect[1]),
+                            max(1, int(display_rect[2])),
+                            max(1, int(display_rect[3])),
+                        )
+                    else:
+                        GL.glViewport(0, 0, width, height)
+                    self._draw_grid(view_mat, pt_proj_mat)
+                    GL.glDisable(GL.GL_BLEND)
+                    if getattr(self.renderer, "show_bboxes", False):
+                        self.renderer.render_bboxes_overlay(
+                            view_mat=view_mat,
+                            proj_mat=pt_proj_mat,
+                            selected_prim_path=sel_paths,
+                            viewport_width=width,
+                            viewport_height=height,
+                            target_fbo=frame_fbo,
+                            viewport_rect=display_rect,
+                        )
+                    if sel_paths and getattr(self.renderer, "show_selection_highlight", True):
                         self.renderer.render_selection_outline(
                             view_mat=view_mat,
                             proj_mat=pt_proj_mat,
@@ -716,6 +735,8 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                         target_fbo=frame_fbo,
                         viewport_rect=display_rect,
                     )
+                    if display_rect is not None:
+                        GL.glViewport(0, 0, width, height)
                 else:
                     # Show responsive OpenGL preview while background Morton LBVH builds
                     self.renderer.render(
@@ -728,6 +749,8 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
                         viewport_height=height,
                         default_fbo=frame_fbo,
                     )
+                    self._draw_grid(view_mat, proj_mat)
+                    GL.glDisable(GL.GL_BLEND)
                 if more_samples:
                     frame_ms = (time.perf_counter() - t_frame_start) * 1000.0
                     next_ms = max(16, min(120, int(frame_ms * 0.25))) if not bvh_building_now else 25

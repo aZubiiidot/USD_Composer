@@ -68,7 +68,7 @@ __device__ __forceinline__ bool resolve_2d_tex_and_uv(
     out_obj = 0;
     out_u = 0.0f;
     out_v = 0.0f;
-    if (!h || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) {
+    if (!h || h->disable_textures != 0u || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) {
         return false;
     }
     const uc_optix::UcMdlTextureEntry& e = h->mdl_textures[texture_idx];
@@ -136,7 +136,7 @@ __device__ __forceinline__ bool resolve_3d_tex_and_uvw(
     out_u = 0.0f;
     out_v = 0.0f;
     out_w = 0.0f;
-    if (!h || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) {
+    if (!h || h->disable_textures != 0u || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) {
         return false;
     }
     const uc_optix::UcMdlTextureEntry& e = h->mdl_textures[texture_idx];
@@ -260,7 +260,7 @@ __device__ void tex_texel_float4_2d(
     tct_float /*frame*/
 ) {
     const auto* h = reinterpret_cast<const uc_optix::UcMdlTexHandler*>(self_base);
-    if (!h || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) {
+    if (!h || h->disable_textures != 0u || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) {
         result[0] = 0.0f; result[1] = 0.0f; result[2] = 0.0f; result[3] = 0.0f;
         return;
     }
@@ -524,7 +524,7 @@ __device__ void tex_texel_float4_3d(
     tct_float /*frame*/
 ) {
     const auto* h = reinterpret_cast<const uc_optix::UcMdlTexHandler*>(self_base);
-    if (!h || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) {
+    if (!h || h->disable_textures != 0u || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) {
         result[0] = 0.0f; result[1] = 0.0f; result[2] = 0.0f; result[3] = 0.0f;
         return;
     }
@@ -601,7 +601,7 @@ __device__ void tex_resolution_3d(
 
 __device__ tct_bool tex_texture_isvalid(Texture_handler_base const* self_base, tct_uint texture_idx) {
     const auto* h = reinterpret_cast<const uc_optix::UcMdlTexHandler*>(self_base);
-    if (!h || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) return false;
+    if (!h || h->disable_textures != 0u || !h->mdl_textures || texture_idx == 0u || texture_idx >= h->num_mdl_textures) return false;
     const uc_optix::UcMdlTextureEntry& e = h->mdl_textures[texture_idx];
     return (e.cuda_tex_obj != 0ull) || (e.udim_lut_offset >= 0);
 }

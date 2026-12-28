@@ -147,9 +147,13 @@ def estimate_rtx_vram_requirement(
     per_px_bytes = 64 + 56 + 56 + (368 if restir_on else 0)
     aov_bytes = px_count * per_px_bytes
 
+    pref_cap = int(getattr(TextureManager, "VIEWPORT_MAX_DIM", 2048) or 2048)
+    pref_cap = max(256, min(4096, pref_cap))
+
     unique_tex_count = _count_unique_scene_textures(batches, purposes)
     tri_bytes = int(unique_orig_tris) * 280
-    tex_cap_est = 512 if unique_tex_count > 600 else (1024 if unique_tex_count > 200 else 2048)
+    count_cap = 512 if unique_tex_count > 600 else (1024 if unique_tex_count > 200 else 4096)
+    tex_cap_est = min(pref_cap, count_cap)
     # BC4=0.5 B/px, BC5/BC7=1.0 B/px; with full mip chain (~1.34x) conservative ~1.34 B/px
     tex_bytes = int(float(unique_tex_count) * float(tex_cap_est) * float(tex_cap_est) * 1.34)
     est_bytes = tri_bytes + tex_bytes + aov_bytes
@@ -202,15 +206,11 @@ def estimate_rtx_vram_requirement(
         )
 
     if guard:
-        tex_cap = 512 if unique_tex_count > 200 else 1024
-    elif unique_tex_count > 600:
-        tex_cap = 512
-    elif unique_tex_count > 200:
-        tex_cap = 1024
+        tex_cap = min(pref_cap, 512 if unique_tex_count > 200 else 1024)
     else:
-        tex_cap = 4096
+        tex_cap = min(pref_cap, count_cap)
 
-    if effective_free_b > 0 and unique_tex_count > 200:
+    if effective_free_b > 0 and unique_tex_count > 0:
         lod_tris_est = int(dstats.get("lod_total_tris", 0) or unique_orig_tris) if guard else unique_orig_tris
         eff_aov_scaled = int(float(aov_bytes) * (recommended_rtx_scale_cap * recommended_rtx_scale_cap))
         avail_tex = max(0, int(effective_free_b) - int(lod_tris_est) * 200 - eff_aov_scaled)
@@ -220,6 +220,10 @@ def estimate_rtx_vram_requirement(
             tex_cap = min(tex_cap, 256)
     if effective_free_b > 0 and effective_free_b < 512 * 1024 * 1024:
         tex_cap = min(tex_cap, 256)
+    if tex_cap != tex_cap_est:
+        tex_bytes = int(float(unique_tex_count) * float(tex_cap) * float(tex_cap) * 1.34)
+        eff_aov_scaled = int(float(aov_bytes) * (recommended_rtx_scale_cap * recommended_rtx_scale_cap))
+        est_bytes = tri_bytes + tex_bytes + eff_aov_scaled
 
     return {
         "guard": guard,
@@ -802,17 +806,8 @@ class OptixPathTracerEngine:
                 if ext != ".dds" and _NATIVE is not None and hasattr(_NATIVE, "dds_probe_header"):
                     cand = TextureManager.get_sidecar_dds_path(img_p)
                     allowed_dxgi = (98, 99) if is_srgb else (80, 83, 98, 99)
-                    if os.path.isfile(cand):
-                        try:
-                            hdr = _NATIVE.dds_probe_header(cand)
-                            if (
-                                hdr.get("valid")
-                                and int(hdr.get("dxgi_format", 0)) in allowed_dxgi
-                                and os.stat(cand).st_mtime >= os.stat(img_p).st_mtime - 1e-3
-                            ):
-                                dds_p = cand
-                        except Exception:
-                            dds_p = None
+                    if TextureManager.is_dds_fresh_for_cap(cand, img_p, allowed_dxgi=allowed_dxgi) is True:
+                        dds_p = cand
                 if dds_p is None:
                     dds_p = TextureManager.resolve_or_bake_sidecar_dds(img_p, role="color", is_srgb=is_srgb)
                 if dds_p:
@@ -1330,6 +1325,8 @@ class OptixPathTracerEngine:
             "dome_format": int(getattr(gl_renderer, "dome_texture_format", 0) or 0),
             "ies_count": int(len(ies_row_map)),
             "show_dome_bg": 1 if getattr(gl_renderer, "show_dome_background", False) else 0,
+            "show_textures": 1 if getattr(gl_renderer, "show_textures", True) else 0,
+            "show_meshes": 1 if getattr(gl_renderer, "show_meshes", True) else 0,
             "enable_shadows": 1,
             "enable_diffuse": 1,
             "enable_specular": 1,

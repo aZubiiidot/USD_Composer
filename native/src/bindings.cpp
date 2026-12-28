@@ -535,6 +535,8 @@ NB_MODULE(usd_composer_native, m) {
             lp.dome_format = state.contains("dome_format") ? nb::cast<int32_t>(state["dome_format"]) : 0;
             lp.ies_count = state.contains("ies_count") ? nb::cast<uint32_t>(state["ies_count"]) : 0u;
             lp.show_dome_bg = nb::cast<int32_t>(state["show_dome_bg"]);
+            lp.show_textures = state.contains("show_textures") ? nb::cast<uint32_t>(state["show_textures"]) : 1u;
+            lp.show_meshes = state.contains("show_meshes") ? nb::cast<uint32_t>(state["show_meshes"]) : 1u;
             lp.enable_shadows = nb::cast<int32_t>(state["enable_shadows"]);
             lp.enable_diffuse = nb::cast<int32_t>(state["enable_diffuse"]);
             lp.enable_specular = nb::cast<int32_t>(state["enable_specular"]);

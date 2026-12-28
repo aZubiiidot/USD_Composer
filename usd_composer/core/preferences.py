@@ -254,12 +254,16 @@ def apply_runtime_preferences(prefs: Optional[PreferencesManager] = None) -> Non
         if res_mode not in ("exclusive", "keep_both"):
             res_mode = "exclusive"
         from usd_composer.renderer.textures import TextureManager
+        old_cap = int(getattr(TextureManager, "VIEWPORT_MAX_DIM", 2048) or 2048)
+        old_dds = int(getattr(TextureManager, "DDS_SIDECAR_MAX_DIM", 2048) or 0)
         TextureManager.VIEWPORT_MAX_DIM = cap
         TextureManager.VRAM_TEXTURE_BUDGET_MB = vram_mb
         TextureManager.DDS_SIDECAR_MAX_DIM = dds_dim
         TextureManager.AUTO_GENERATE_DDS_SIDECARS = auto_dds
         TextureManager.VRAM_RESIDENCY_MODE = res_mode
-        if hasattr(TextureManager, "_dds_prewarm_lock"):
+        if (old_cap != cap or old_dds != dds_dim) and hasattr(TextureManager, "invalidate_resolution_caches"):
+            TextureManager.invalidate_resolution_caches()
+        elif hasattr(TextureManager, "_dds_prewarm_lock"):
             with TextureManager._dds_prewarm_lock:
                 TextureManager._dds_prewarm_seen.clear()
     except Exception as _exc:

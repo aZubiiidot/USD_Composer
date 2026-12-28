@@ -373,6 +373,10 @@ struct __align__(16) OptixLaunchParams {
     cudaTextureObject_t ies_lut_tex;
     int32_t has_rect_tex_array;
     int32_t has_ies_lut;
+
+    // Package 5A: Viewport Show menu parity flags
+    uint32_t show_textures;
+    uint32_t show_meshes;
 };
 
 struct alignas(OPTIX_SBT_ALIGN) RayGenSbtData {
