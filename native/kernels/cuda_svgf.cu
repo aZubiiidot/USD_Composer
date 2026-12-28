@@ -30,7 +30,7 @@ __device__ __forceinline__ float3 svgf_decode_norm(const float4& g) {
     return make_float3(nx * inv, ny * inv, nz * inv);
 }
 
-__device__ __forceinline__ float3 svgf_fetch_demod(
+__device__ __forceinline__ float3 svgf_fetch_demod_raw(
     uint32_t idx,
     const ushort4* __restrict__ demod_opt,
     const float4* __restrict__ color_in,
@@ -51,13 +51,46 @@ __device__ __forceinline__ float3 svgf_fetch_demod(
     return svgf_safe3(make_float3(c.x / ax, c.y / ay, c.z / az));
 }
 
-// Pass 1: Temporal Reprojection + Neighborhood Variance Clamping + Moment Tracking
+__device__ __forceinline__ float3 svgf_fetch_demod(
+    uint32_t idx,
+    const ushort4* __restrict__ demod_opt,
+    const float4* __restrict__ color_in,
+    const float4* __restrict__ albedo_in,
+    int has_demod,
+    uint32_t sample_count,
+    int interactive_mode
+) {
+    float3 dem = svgf_fetch_demod_raw(idx, demod_opt, color_in, albedo_in, has_demod);
+    // Stationary camera under ReSTIR: transition smoothly into progressively accumulated color_out
+    // using matching 0.03f albedo floor so sc=16..64 converges cleanly instead of looping 1-frame noise.
+    if (has_demod != 0 && interactive_mode == 0 && sample_count >= 4u) {
+        float3 prog_dem = svgf_fetch_demod_raw(idx, nullptr, color_in, albedo_in, 0);
+        float prog_w = (sample_count >= 12u)
+            ? 1.0f
+            : fminf(fmaxf(static_cast<float>(sample_count - 3u) / 9.0f, 0.0f), 1.0f);
+        dem = make_float3(
+            dem.x * (1.0f - prog_w) + prog_dem.x * prog_w,
+            dem.y * (1.0f - prog_w) + prog_dem.y * prog_w,
+            dem.z * (1.0f - prog_w) + prog_dem.z * prog_w
+        );
+    }
+    float lum = svgf_luma(dem);
+    float max_dem_l = (interactive_mode != 0) ? 32.0f : 96.0f;
+    if (lum > max_dem_l && isfinite(lum)) {
+        float sc = max_dem_l / lum;
+        dem = make_float3(dem.x * sc, dem.y * sc, dem.z * sc);
+    }
+    return svgf_safe3(dem);
+}
+
+// Pass 1: Temporal Reprojection + 3x3 Outlier Clamp + Neighborhood Variance Clamping + Moment Tracking
 extern "C" __global__ void svgf_temporal_accumulate_kernel(
     const ushort4* __restrict__ demod_opt,
     const float4* __restrict__ color_in,
     const float4* __restrict__ albedo_in,
     const float4* __restrict__ gbuf_in,
     const ushort4* __restrict__ motion_in,
+    const uint2* __restrict__ prev_nd_in,
     const ushort4* __restrict__ hist_illum_in,
     const float2* __restrict__ hist_moments_in,
     ushort4* __restrict__ hist_illum_out,
@@ -67,26 +100,26 @@ extern "C" __global__ void svgf_temporal_accumulate_kernel(
     uint32_t height,
     int has_demod,
     int has_prev_frame,
-    int reset_history
+    int reset_history,
+    uint32_t sample_count,
+    int interactive_mode
 ) {
     uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
 
     uint32_t idx = y * width + x;
-    float3 cur_demod = svgf_fetch_demod(idx, demod_opt, color_in, albedo_in, has_demod);
+    float3 cur_demod = svgf_fetch_demod(idx, demod_opt, color_in, albedo_in, has_demod, sample_count, interactive_mode);
     float4 cur_g = gbuf_in[idx];
     float4 cur_a = albedo_in[idx];
     float4 mv = (motion_in != nullptr) ? uc_optix::unpack_h4(motion_in[idx]) : make_float4(0.0f, 0.0f, -1.0f, 0.0f);
 
-    float lum = svgf_luma(cur_demod);
-    float2 cur_mom = make_float2(lum, lum * lum);
-
-    // Compute 3x3 spatial moments & min/max envelope for anti-ghosting clamp + fallback variance
-    float3 sum1 = make_float3(0.0f, 0.0f, 0.0f);
-    float3 sum2 = make_float3(0.0f, 0.0f, 0.0f);
-    float m_cnt = 0.0f;
-    float lum_m1 = 0.0f, lum_m2 = 0.0f;
+    // Compute 3x3 surrounding neighbor stats first so center fireflies cannot inflate their own clamp threshold
+    float3 nb_sum1 = make_float3(0.0f, 0.0f, 0.0f);
+    float3 nb_sum2 = make_float3(0.0f, 0.0f, 0.0f);
+    float nb_cnt = 0.0f;
+    float nb_lum_m1 = 0.0f, nb_lum_m2 = 0.0f;
+    float nb_max_l = 0.0f;
     float3 cur_N = svgf_decode_norm(cur_g);
     float cur_z = cur_g.w;
 
@@ -94,6 +127,7 @@ extern "C" __global__ void svgf_temporal_accumulate_kernel(
         int ny = static_cast<int>(y) + dy;
         if (ny < 0 || ny >= static_cast<int>(height)) continue;
         for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
             int nx = static_cast<int>(x) + dx;
             if (nx < 0 || nx >= static_cast<int>(width)) continue;
             uint32_t n_idx = static_cast<uint32_t>(ny) * width + static_cast<uint32_t>(nx);
@@ -104,16 +138,44 @@ extern "C" __global__ void svgf_temporal_accumulate_kernel(
                 float nd = cur_N.x * nN.x + cur_N.y * nN.y + cur_N.z * nN.z;
                 if (nd < 0.7f) continue;
             }
-            float3 ndemod = svgf_fetch_demod(n_idx, demod_opt, color_in, albedo_in, has_demod);
+            float3 ndemod = svgf_fetch_demod(n_idx, demod_opt, color_in, albedo_in, has_demod, sample_count, interactive_mode);
             float nl = svgf_luma(ndemod);
-            sum1.x += ndemod.x; sum1.y += ndemod.y; sum1.z += ndemod.z;
-            sum2.x += ndemod.x * ndemod.x; sum2.y += ndemod.y * ndemod.y; sum2.z += ndemod.z * ndemod.z;
-            lum_m1 += nl;
-            lum_m2 += nl * nl;
-            m_cnt += 1.0f;
+            nb_sum1.x += ndemod.x; nb_sum1.y += ndemod.y; nb_sum1.z += ndemod.z;
+            nb_sum2.x += ndemod.x * ndemod.x; nb_sum2.y += ndemod.y * ndemod.y; nb_sum2.z += ndemod.z * ndemod.z;
+            nb_lum_m1 += nl;
+            nb_lum_m2 += nl * nl;
+            nb_max_l = fmaxf(nb_max_l, nl);
+            nb_cnt += 1.0f;
         }
     }
-    m_cnt = fmaxf(m_cnt, 1.0f);
+
+    // Pass-0 3x3 neighbor outlier clamp (especially critical during interactive movement or low history)
+    if (nb_cnt >= 3.0f && cur_a.w > 0.02f) {
+        float nb_mean_l = nb_lum_m1 / nb_cnt;
+        float cl = svgf_luma(cur_demod);
+        bool tight_clamp = (interactive_mode != 0 || reset_history != 0 || sample_count < 4u);
+        float mult = tight_clamp ? 2.5f : 3.5f;
+        float mean_cap = tight_clamp ? (nb_mean_l * 5.0f + 1.5f) : (nb_mean_l * 8.0f + 2.5f);
+        float floor_cap = tight_clamp ? 2.5f : 4.0f;
+        float spike_cap = fmaxf(fminf(nb_max_l * mult, mean_cap), floor_cap);
+        if (cl > spike_cap && cl > 1.0f) {
+            float sc = spike_cap / cl;
+            cur_demod = make_float3(cur_demod.x * sc, cur_demod.y * sc, cur_demod.z * sc);
+        }
+    }
+
+    float lum = svgf_luma(cur_demod);
+    float2 cur_mom = make_float2(lum, lum * lum);
+    float3 sum1 = make_float3(nb_sum1.x + cur_demod.x, nb_sum1.y + cur_demod.y, nb_sum1.z + cur_demod.z);
+    float3 sum2 = make_float3(
+        nb_sum2.x + cur_demod.x * cur_demod.x,
+        nb_sum2.y + cur_demod.y * cur_demod.y,
+        nb_sum2.z + cur_demod.z * cur_demod.z
+    );
+    float m_cnt = fmaxf(nb_cnt + 1.0f, 1.0f);
+    float lum_m1 = nb_lum_m1 + lum;
+    float lum_m2 = nb_lum_m2 + lum * lum;
+
     float3 box_mean = make_float3(sum1.x / m_cnt, sum1.y / m_cnt, sum1.z / m_cnt);
     float3 box_std = make_float3(
         sqrtf(fmaxf(sum2.x / m_cnt - box_mean.x * box_mean.x, 0.0f)),
@@ -121,6 +183,9 @@ extern "C" __global__ void svgf_temporal_accumulate_kernel(
         sqrtf(fmaxf(sum2.z / m_cnt - box_mean.z * box_mean.z, 0.0f))
     );
     float spatial_var = fmaxf((lum_m2 / m_cnt) - (lum_m1 / m_cnt) * (lum_m1 / m_cnt), 0.0f);
+    if (interactive_mode == 0 && sample_count >= 4u) {
+        spatial_var /= fmaxf(static_cast<float>(sample_count) * 0.35f, 1.0f);
+    }
 
     float3 out_illum = cur_demod;
     float2 out_mom = cur_mom;
@@ -154,6 +219,18 @@ extern "C" __global__ void svgf_temporal_accumulate_kernel(
                 if (bw <= 1e-4f) continue;
 
                 uint32_t s_idx = static_cast<uint32_t>(sy) * width + static_cast<uint32_t>(sx);
+                if (prev_nd_in != nullptr) {
+                    uint2 t_pk = prev_nd_in[s_idx];
+                    float t_z = __uint_as_float(t_pk.y);
+                    if ((cur_z > 0.0f && t_z <= 0.0f) || (cur_z <= 0.0f && t_z > 0.0f)) continue;
+                    if (cur_z > 0.0f) {
+                        float3 t_N = uc_optix::unpack_oct_snorm16(t_pk.x);
+                        float t_nd = cur_N.x * t_N.x + cur_N.y * t_N.y + cur_N.z * t_N.z;
+                        if (t_nd < 0.90f) continue;
+                        float rel_dz = fabsf(cur_z - t_z) / fmaxf(cur_z, 1e-4f);
+                        if (rel_dz > 0.08f) continue;
+                    }
+                }
                 float4 hc = uc_optix::unpack_h4(hist_illum_in[s_idx]);
                 if (hc.w <= 0.0f || !isfinite(hc.x) || !isfinite(hc.y) || !isfinite(hc.z)) continue;
                 float2 hm = hist_moments_in[s_idx];
@@ -176,31 +253,40 @@ extern "C" __global__ void svgf_temporal_accumulate_kernel(
 
             // Soft 3x3 neighborhood clamping prevents ghosting on fast moving lights/shadows
             float3 clamp_lo = make_float3(
-                fmaxf(0.0f, box_mean.x - 2.5f * box_std.x - 0.02f),
-                fmaxf(0.0f, box_mean.y - 2.5f * box_std.y - 0.02f),
-                fmaxf(0.0f, box_mean.z - 2.5f * box_std.z - 0.02f)
+                fmaxf(0.0f, box_mean.x - 2.2f * box_std.x - 0.02f),
+                fmaxf(0.0f, box_mean.y - 2.2f * box_std.y - 0.02f),
+                fmaxf(0.0f, box_mean.z - 2.2f * box_std.z - 0.02f)
             );
             float3 clamp_hi = make_float3(
-                box_mean.x + 2.5f * box_std.x + 0.05f,
-                box_mean.y + 2.5f * box_std.y + 0.05f,
-                box_mean.z + 2.5f * box_std.z + 0.05f
+                box_mean.x + 2.2f * box_std.x + 0.04f,
+                box_mean.y + 2.2f * box_std.y + 0.04f,
+                box_mean.z + 2.2f * box_std.z + 0.04f
             );
             h_col.x = fminf(fmaxf(h_col.x, clamp_lo.x), clamp_hi.x);
             h_col.y = fminf(fmaxf(h_col.y, clamp_lo.y), clamp_hi.y);
             h_col.z = fminf(fmaxf(h_col.z, clamp_lo.z), clamp_hi.z);
 
-            hist_len = fminf(h_n + 1.0f, 32.0f);
-            float alpha = fmaxf(0.05f, 1.0f / hist_len);
-            out_illum = make_float3(
-                h_col.x * (1.0f - alpha) + cur_demod.x * alpha,
-                h_col.y * (1.0f - alpha) + cur_demod.y * alpha,
-                h_col.z * (1.0f - alpha) + cur_demod.z * alpha
-            );
+            hist_len = fminf(h_n + 1.0f, (interactive_mode == 0) ? 64.0f : 24.0f);
+            float alpha = fmaxf(1.0f / hist_len, (interactive_mode == 0 && sample_count >= 4u) ? 0.015f : 0.05f);
+            if (interactive_mode == 0 && has_demod != 0 && sample_count >= 12u) {
+                // Accumulated color_out buffer already converged cleanly; track directly without 1-frame lag
+                out_illum = cur_demod;
+                alpha = fmaxf(alpha, 0.35f);
+            } else {
+                out_illum = make_float3(
+                    h_col.x * (1.0f - alpha) + cur_demod.x * alpha,
+                    h_col.y * (1.0f - alpha) + cur_demod.y * alpha,
+                    h_col.z * (1.0f - alpha) + cur_demod.z * alpha
+                );
+            }
             out_mom = make_float2(
                 h_mom.x * (1.0f - alpha) + cur_mom.x * alpha,
                 h_mom.y * (1.0f - alpha) + cur_mom.y * alpha
             );
             float t_var = fmaxf(out_mom.y - out_mom.x * out_mom.x, 0.0f);
+            if (interactive_mode == 0 && sample_count >= 4u) {
+                t_var = fminf(t_var, spatial_var);
+            }
             out_var = (hist_len < 4.0f) ? fmaxf(t_var, spatial_var * (4.0f - hist_len) * 0.25f) : t_var;
         }
     }
@@ -262,7 +348,7 @@ extern "C" __global__ void svgf_atrous_step_kernel(
         }
     }
     f_var = f_var / fmaxf(f_var_w, 1e-4f);
-    float phi_l = 4.0f * sqrtf(fmaxf(f_var, 1e-5f)) + 0.025f;
+    float phi_l = 2.4f * sqrtf(fmaxf(f_var, 1e-6f)) + 0.012f;
 
     // 5x5 À-Trous B-spline kernel weights
     static constexpr float h[3] = {3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f};
@@ -291,7 +377,8 @@ extern "C" __global__ void svgf_atrous_step_kernel(
             float w_n = powf(nd, 64.0f);
 
             float dz = fabsf(c_z - q_z);
-            float sigma_z = fmaxf(c_z * 0.04f, 0.02f) * static_cast<float>(max(step_size, 1));
+            float step_scale = fminf(sqrtf(static_cast<float>(max(step_size, 1))), 3.0f);
+            float sigma_z = fmaxf(c_z * 0.04f, 0.015f) * step_scale;
             float w_z = expf(-dz / sigma_z);
 
             float4 q_iv = uc_optix::unpack_h4(src_illum_var[q_idx]);
@@ -303,7 +390,7 @@ extern "C" __global__ void svgf_atrous_step_kernel(
                 w_r = expf(-fabsf(c_rough - q_rough) / 0.15f);
             }
             float alb_diff = fabsf(c_a.x - q_a.x) + fabsf(c_a.y - q_a.y) + fabsf(c_a.z - q_a.z);
-            float w_alb = expf(-alb_diff / 0.18f);
+            float w_alb = expf(-alb_diff / 0.12f);
 
             float w = kernel_w * w_n * w_z * w_l * w_r * w_alb;
             if (!isfinite(w) || w <= 1e-6f) continue;

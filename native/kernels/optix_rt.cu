@@ -1468,7 +1468,7 @@ __forceinline__ __device__ float3 trace_path(
                             (ea.bsdf_diffuse.z + ea.bsdf_glossy.z) * kPI
                         );
                     }
-                    first_alb = clamp3(est_alb, 0.02f, 1.0f);
+                    first_alb = clamp3(est_alb, 0.03f, 1.0f);
                     first_hit_mask = 1.0f;
                     if (params.lighting_mode == 2) {
                         radiance = first_alb * 1.8f;
@@ -1477,9 +1477,12 @@ __forceinline__ __device__ float3 trace_path(
                 }
 
                 float3 direct_Lo = eval_direct_nee_mdl(mdl_rec, mdl_state, res_data, P, geom_face_N, V, hit_t, ior1, ior2, rng);
-                if ((diff_bounces > 0 || trans_bounces > 0) && params.firefly_clamp > 0.1f) {
+                if (params.firefly_clamp > 0.1f) {
+                    float nee_cap = (diff_bounces > 0 || trans_bounces > 0)
+                        ? ((params.interactive_mode != 0u) ? fminf(params.firefly_clamp, 4.0f) : params.firefly_clamp)
+                        : ((params.interactive_mode != 0u) ? (fminf(params.firefly_clamp, 4.0f) * 1.5f) : (params.firefly_clamp * 2.5f));
                     float dm = max3(direct_Lo);
-                    if (dm > params.firefly_clamp) direct_Lo *= params.firefly_clamp / dm;
+                    if (dm > nee_cap) direct_Lo *= nee_cap / dm;
                 }
                 radiance += throughput * direct_Lo;
 
@@ -1511,7 +1514,8 @@ __forceinline__ __device__ float3 trace_path(
                     diff_bounces++;
                 }
 
-                float3 bw = clamp3(make_float3(sd.bsdf_over_pdf.x, sd.bsdf_over_pdf.y, sd.bsdf_over_pdf.z), 0.0f, 12.0f);
+                float max_bw = (params.interactive_mode != 0u) ? 3.0f : 5.0f;
+                float3 bw = clamp3(make_float3(sd.bsdf_over_pdf.x, sd.bsdf_over_pdf.y, sd.bsdf_over_pdf.z), 0.0f, max_bw);
                 throughput *= bw;
                 last_brdf_pdf = (sd.event_type & mi::neuraylib::BSDF_EVENT_SPECULAR) ? 1e4f : fmaxf(sd.pdf, 1e-5f);
 
@@ -1673,8 +1677,8 @@ __forceinline__ __device__ float3 trace_path(
             first_proto_id = proto_id;
             float3 alb_eff = mix3(base_col, sss_color, mat_sss);
             alb_eff = mix3(alb_eff, trans_color, mat_trans * 0.85f);
-            float3 alb_met = mix3(alb_eff, make_float3(1.0f, 1.0f, 1.0f), metallic * 0.85f);
-            first_alb = make_float3(fmaxf(alb_met.x, 0.12f), fmaxf(alb_met.y, 0.12f), fmaxf(alb_met.z, 0.12f));
+            float3 alb_met = mix3(alb_eff, make_float3(1.0f, 1.0f, 1.0f), metallic * 0.35f);
+            first_alb = make_float3(fmaxf(alb_met.x, 0.03f), fmaxf(alb_met.y, 0.03f), fmaxf(alb_met.z, 0.03f));
             first_hit_mask = 1.0f;
             if (params.lighting_mode == 2) {
                 radiance = base_col * 1.8f;
@@ -1702,9 +1706,12 @@ __forceinline__ __device__ float3 trace_path(
             base_col, roughness, metallic, F0, spec_prob, diff_weight, rng,
             coat_w, coat_r, coat_ior, coat_col
         );
-        if ((diff_bounces > 0 || trans_bounces > 0) && params.firefly_clamp > 0.1f) {
+        if (params.firefly_clamp > 0.1f) {
+            float nee_cap = (diff_bounces > 0 || trans_bounces > 0)
+                ? ((params.interactive_mode != 0u) ? fminf(params.firefly_clamp, 4.0f) : params.firefly_clamp)
+                : ((params.interactive_mode != 0u) ? (fminf(params.firefly_clamp, 4.0f) * 1.5f) : (params.firefly_clamp * 2.5f));
             float dm = max3(direct_Lo);
-            if (dm > params.firefly_clamp) direct_Lo *= params.firefly_clamp / dm;
+            if (dm > nee_cap) direct_Lo *= nee_cap / dm;
         }
         radiance += throughput * direct_Lo;
 
@@ -1875,10 +1882,50 @@ __forceinline__ __device__ float3 trace_path(
 
     if (params.firefly_clamp > 0.1f && first_hit_mask > 0.5f) {
         float lum = dot3(radiance, make_float3(0.2126f, 0.7152f, 0.0722f));
-        float lim = fmaxf(params.firefly_clamp * 6.0f, 20.0f);
+        float lim = (params.interactive_mode != 0u)
+            ? fminf(fmaxf(params.firefly_clamp * 2.0f, 6.0f), 12.0f)
+            : fmaxf(params.firefly_clamp * 6.0f, 20.0f);
         if (lum > lim) radiance *= lim / lum;
     }
     return make_float3(fmaxf(radiance.x, 0.0f), fmaxf(radiance.y, 0.0f), fmaxf(radiance.z, 0.0f));
+}
+
+__forceinline__ __device__ float3 reconstruct_prev_surface_P(
+    int px, int py, uint32_t dim_x, uint32_t dim_y,
+    float prev_t, const float3& fallback_P
+) {
+    if (params.prev_eye_pos.w < 0.5f || prev_t <= 0.0f || !isfinite(prev_t)) {
+        return fallback_P;
+    }
+    float u = (static_cast<float>(px) + 0.5f) / static_cast<float>(dim_x);
+    float v = (static_cast<float>(py) + 0.5f) / static_cast<float>(dim_y);
+    float ndc_x = u * 2.0f - 1.0f;
+    float ndc_y = v * 2.0f - 1.0f;
+    float4 re;
+    re.x = ndc_x * params.prev_inv_proj[0].x + ndc_y * params.prev_inv_proj[1].x - params.prev_inv_proj[2].x + params.prev_inv_proj[3].x;
+    re.y = ndc_x * params.prev_inv_proj[0].y + ndc_y * params.prev_inv_proj[1].y - params.prev_inv_proj[2].y + params.prev_inv_proj[3].y;
+    re.z = ndc_x * params.prev_inv_proj[0].z + ndc_y * params.prev_inv_proj[1].z - params.prev_inv_proj[2].z + params.prev_inv_proj[3].z;
+    re.w = ndc_x * params.prev_inv_proj[0].w + ndc_y * params.prev_inv_proj[1].w - params.prev_inv_proj[2].w + params.prev_inv_proj[3].w;
+    if (params.is_ortho != 0) {
+        float inv_w = (fabsf(re.w) > 1e-6f) ? (1.0f / re.w) : 1.0f;
+        float ex = re.x * inv_w;
+        float ey = re.y * inv_w;
+        float ez = re.z * inv_w;
+        float3 prev_ro = make_float3(
+            ex * params.prev_inv_view[0].x + ey * params.prev_inv_view[1].x + ez * params.prev_inv_view[2].x + params.prev_inv_view[3].x,
+            ex * params.prev_inv_view[0].y + ey * params.prev_inv_view[1].y + ez * params.prev_inv_view[2].y + params.prev_inv_view[3].y,
+            ex * params.prev_inv_view[0].z + ey * params.prev_inv_view[1].z + ez * params.prev_inv_view[2].z + params.prev_inv_view[3].z
+        );
+        float3 prev_rd = normalize3(make_float3(-params.prev_inv_view[2].x, -params.prev_inv_view[2].y, -params.prev_inv_view[2].z));
+        return prev_ro + prev_rd * prev_t;
+    }
+    float3 prev_ro = f3(params.prev_eye_pos);
+    float4 rw;
+    rw.x = re.x * params.prev_inv_view[0].x + re.y * params.prev_inv_view[1].x - params.prev_inv_view[2].x;
+    rw.y = re.x * params.prev_inv_view[0].y + re.y * params.prev_inv_view[1].y - params.prev_inv_view[2].y;
+    rw.z = re.x * params.prev_inv_view[0].z + re.y * params.prev_inv_view[1].z - params.prev_inv_view[2].z;
+    float3 prev_rd = normalize3(f3(rw));
+    return prev_ro + prev_rd * prev_t;
 }
 
 __forceinline__ __device__ void compute_camera_ray(
@@ -2233,8 +2280,8 @@ __forceinline__ __device__ void decode_hit_material(
 
     float3 alb_eff = mix3(out_base_col, out_sss_col, out_sss);
     alb_eff = mix3(alb_eff, out_trans_col, out_trans * 0.85f);
-    float3 alb_met = mix3(alb_eff, make_float3(1.0f, 1.0f, 1.0f), out_met * 0.85f);
-    out_alb_eff = make_float3(fmaxf(alb_met.x, 0.12f), fmaxf(alb_met.y, 0.12f), fmaxf(alb_met.z, 0.12f));
+    float3 alb_met = mix3(alb_eff, make_float3(1.0f, 1.0f, 1.0f), out_met * 0.35f);
+    out_alb_eff = make_float3(fmaxf(alb_met.x, 0.03f), fmaxf(alb_met.y, 0.03f), fmaxf(alb_met.z, 0.03f));
 }
 
 }  // namespace
@@ -2818,11 +2865,16 @@ extern "C" __global__ void __raygen__restir_init() {
             );
             float3 cur_col = f3(params.color_out[out_i]);
             float3 rad_for_demod = (sc > 0u) ? cur_col : sample_rad;
-            float3 dm = make_float3(
+            float3 dm = uc_optix::safe_vec3_di(make_float3(
                 rad_for_demod.x / alb_out.x,
                 rad_for_demod.y / alb_out.y,
                 rad_for_demod.z / alb_out.z
-            );
+            ));
+            float dm_lum = uc_optix::di_lum(dm);
+            float max_dm_l = (params.interactive_mode != 0u) ? 32.0f : 96.0f;
+            if (dm_lum > max_dm_l && isfinite(dm_lum)) {
+                dm *= max_dm_l / dm_lum;
+            }
             params.demod_out[out_i] = uc_optix::pack_h4(dm.x, dm.y, dm.z, 1.0f);
         }
         if (params.spec_albedo_out) params.spec_albedo_out[out_i] = uc_optix::pack_h4(F_V.x, F_V.y, F_V.z, roughness);
@@ -3091,8 +3143,14 @@ extern "C" __global__ void __raygen__restir_reuse() {
     float hit_t = params.normal_depth_out[out_i].w;
     if (hit_t <= 0.0f) hit_t = sqrtf(fmaxf(dot3(f3(params.eye_pos) - P, f3(params.eye_pos) - P), 1e-6f));
 
-    uint32_t seed_in = idx.x * 3571u + idx.y * 8191u + (params.restir_frame_index + 17u) * 41299u;
+    uint32_t seed_in = idx.x * 3571u + idx.y * 8191u + (params.restir_frame_index + 17u) * 41299u + static_cast<uint32_t>(params.frame_seed * 65536.0f);
     uint32_t rng = pcg_hash(seed_in);
+
+    const bool is_inter = (params.interactive_mode != 0u);
+    const float di_m_cap = is_inter ? uc_optix::RESTIR_DI_MAX_M_INTERACTIVE : uc_optix::RESTIR_DI_MAX_M;
+    const float di_w_cap = is_inter ? 24.0f : 500.0f;
+    const float gi_w_cap = is_inter ? 16.0f : 250.0f;
+    const float gi_jac_cap = is_inter ? 1.5f : 3.0f;
 
     uc_optix::ReSTIRDIReservoir di_acc = params.di_init[out_i];
     uc_optix::ReSTIRGIReservoir gi_acc = params.gi_init[out_i];
@@ -3100,7 +3158,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
     float z_gi_base = fmaxf(gi_acc.state.z, 1.0f);
 
     // 1. Temporal Reuse (skip on stationary reset sc == 0 so light/material edits start fresh)
-    bool allow_temporal = (params.interactive_mode != 0u) || (sc > 0u);
+    bool allow_temporal = is_inter || (sc > 0u);
     if (allow_temporal && params.prev_eye_pos.w >= 0.5f && params.motion_out != nullptr && params.di_res_in != nullptr && params.gi_res_in != nullptr) {
         float4 mv = uc_optix::unpack_h4(params.motion_out[out_i]);
         if (mv.w > 0.5f) {
@@ -3110,41 +3168,56 @@ extern "C" __global__ void __raygen__restir_reuse() {
             int py = min(max(static_cast<int>(floorf((cv + mv.y) * static_cast<float>(dim.y))), 0), static_cast<int>(dim.y) - 1);
             uint32_t p_idx = static_cast<uint32_t>(py) * dim.x + static_cast<uint32_t>(px);
 
-            // Temporal DI (include shadowed M_hist when stats.y == 0)
-            uc_optix::ReSTIRDIReservoir p_di = params.di_res_in[p_idx];
-            if (p_di.stats.w > 0.0f) {
-                float m_hist = fminf(p_di.stats.w, uc_optix::RESTIR_DI_MAX_M);
-                float w_t = 0.0f;
-                if (static_cast<int>(rintf(p_di.pos_type.w)) >= -1 && p_di.stats.y > 0.0f) {
-                    int te_id = static_cast<int>(rintf(p_di.pos_type.w));
-                    bool has_te_lt = (params.d_lights != nullptr && te_id >= 0 && static_cast<uint32_t>(te_id) < params.num_lights);
-                    float td_m = has_te_lt ? params.d_lights[te_id].dir.w : 1.0f;
-                    float ts_m = has_te_lt ? params.d_lights[te_id].right.w : 1.0f;
-                    float3 tL, tC; float tD = 0.0f;
-                    float ph_t = uc_optix::di_eval_target_pdf(p_di, surf, V, params.enable_diffuse, params.enable_specular, tL, tD, tC, td_m, ts_m);
-                    if (ph_t > 0.0f && isfinite(ph_t)) {
-                        w_t = ph_t * p_di.stats.y * m_hist;
-                    }
+            bool temp_surf_ok = true;
+            float3 prev_P = P;
+            if (params.prev_normal_depth_out != nullptr) {
+                uint2 pg_pk = params.prev_normal_depth_out[p_idx];
+                float prev_t = __uint_as_float(pg_pk.y);
+                float3 prev_N_surf = uc_optix::unpack_oct_snorm16(pg_pk.x);
+                float rel_d = fabsf(hit_t - prev_t) / fmaxf(hit_t, 0.25f);
+                temp_surf_ok = (prev_t > 0.0f && isfinite(prev_t) && dot3(N, prev_N_surf) >= 0.85f && rel_d <= 0.15f);
+                if (temp_surf_ok) {
+                    prev_P = reconstruct_prev_surface_P(px, py, dim.x, dim.y, prev_t, P);
                 }
-                uc_optix::di_update_reservoir(di_acc, p_di, w_t, m_hist, randf(rng));
-                z_di_base += m_hist;
             }
 
-            // Temporal GI (include shadowed M_hist when state.x == 0)
-            uc_optix::ReSTIRGIReservoir p_gi = params.gi_res_in[p_idx];
-            if (p_gi.state.z > 0.0f) {
-                float gm_hist = fminf(p_gi.state.z, uc_optix::RESTIR_GI_MAX_M);
-                float w_gt = 0.0f;
-                if (p_gi.x_s_valid.w > 0.5f && p_gi.state.x > 0.0f) {
-                    float3 gL, gC; float gD = 0.0f;
-                    float ph_gt = uc_optix::gi_eval_target_and_contrib(p_gi, surf, V, params.enable_diffuse, params.enable_specular, gL, gD, gC);
-                    float jac = (gD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, P, f3(p_gi.x_s_valid), uc_optix::gi_get_n(p_gi));
-                    if (ph_gt > 0.0f && jac > 0.0f && isfinite(ph_gt * jac)) {
-                        w_gt = ph_gt * jac * p_gi.state.x * gm_hist;
+            if (temp_surf_ok) {
+                // Temporal DI (tighter M/W caps during interactive camera motion)
+                uc_optix::ReSTIRDIReservoir p_di = params.di_res_in[p_idx];
+                if (p_di.stats.w > 0.0f) {
+                    float m_hist = fminf(p_di.stats.w, di_m_cap);
+                    float w_t = 0.0f;
+                    if (static_cast<int>(rintf(p_di.pos_type.w)) >= -1 && p_di.stats.y > 0.0f) {
+                        int te_id = static_cast<int>(rintf(p_di.pos_type.w));
+                        bool has_te_lt = (params.d_lights != nullptr && te_id >= 0 && static_cast<uint32_t>(te_id) < params.num_lights);
+                        float td_m = has_te_lt ? params.d_lights[te_id].dir.w : 1.0f;
+                        float ts_m = has_te_lt ? params.d_lights[te_id].right.w : 1.0f;
+                        float3 tL, tC; float tD = 0.0f;
+                        float ph_t = uc_optix::di_eval_target_pdf(p_di, surf, V, params.enable_diffuse, params.enable_specular, tL, tD, tC, td_m, ts_m);
+                        if (ph_t > 0.0f && isfinite(ph_t)) {
+                            w_t = ph_t * fminf(p_di.stats.y, di_w_cap) * m_hist;
+                        }
                     }
+                    uc_optix::di_update_reservoir(di_acc, p_di, w_t, m_hist, randf(rng));
+                    z_di_base += m_hist;
                 }
-                uc_optix::gi_update_reservoir(gi_acc, p_gi, w_gt, gm_hist, randf(rng));
-                z_gi_base += gm_hist;
+
+                // Temporal GI (disabled in interactive motion to prevent firefly lag/trailing; real prev_P Jacobian when stationary)
+                uc_optix::ReSTIRGIReservoir p_gi = params.gi_res_in[p_idx];
+                if (!is_inter && p_gi.state.z > 0.0f) {
+                    float gm_hist = fminf(p_gi.state.z, uc_optix::RESTIR_GI_MAX_M);
+                    float w_gt = 0.0f;
+                    if (p_gi.x_s_valid.w > 0.5f && p_gi.state.x > 0.0f) {
+                        float3 gL, gC; float gD = 0.0f;
+                        float ph_gt = uc_optix::gi_eval_target_and_contrib(p_gi, surf, V, params.enable_diffuse, params.enable_specular, gL, gD, gC);
+                        float jac = (gD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, prev_P, f3(p_gi.x_s_valid), uc_optix::gi_get_n(p_gi), gi_jac_cap);
+                        if (ph_gt > 0.0f && jac > 0.0f && isfinite(ph_gt * jac)) {
+                            w_gt = ph_gt * jac * fminf(p_gi.state.x, gi_w_cap) * gm_hist;
+                        }
+                    }
+                    uc_optix::gi_update_reservoir(gi_acc, p_gi, w_gt, gm_hist, randf(rng));
+                    z_gi_base += gm_hist;
+                }
             }
         }
     }
@@ -3187,7 +3260,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
                 float3 sL, sC; float sD = 0.0f;
                 float ph_s = uc_optix::di_eval_target_pdf(n_di, surf, V, params.enable_diffuse, params.enable_specular, sL, sD, sC, sd_m, ss_m);
                 if (ph_s > 0.0f && isfinite(ph_s)) {
-                    w_s = ph_s * fminf(n_di.stats.y, 500.0f) * m_s;
+                    w_s = ph_s * fminf(n_di.stats.y, di_w_cap) * m_s;
                 }
             }
             uc_optix::di_update_reservoir(di_acc, n_di, w_s, m_s, randf(rng));
@@ -3201,9 +3274,9 @@ extern "C" __global__ void __raygen__restir_reuse() {
             if (n_gi.x_s_valid.w > 0.5f && n_gi.state.x > 0.0f) {
                 float3 gL, gC; float gD = 0.0f;
                 float ph_gs = uc_optix::gi_eval_target_and_contrib(n_gi, surf, V, params.enable_diffuse, params.enable_specular, gL, gD, gC);
-                float jac_s = (gD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, uc_optix::surf_P(n_surf), f3(n_gi.x_s_valid), uc_optix::gi_get_n(n_gi));
+                float jac_s = (gD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, uc_optix::surf_P(n_surf), f3(n_gi.x_s_valid), uc_optix::gi_get_n(n_gi), gi_jac_cap);
                 if (ph_gs > 0.0f && jac_s > 0.0f && isfinite(ph_gs * jac_s)) {
-                    w_gs = ph_gs * jac_s * fminf(n_gi.state.x, 250.0f) * gm_s;
+                    w_gs = ph_gs * jac_s * fminf(n_gi.state.x, gi_w_cap) * gm_s;
                 }
             }
             uc_optix::gi_update_reservoir(gi_acc, n_gi, w_gs, gm_s, randf(rng));
@@ -3245,7 +3318,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
                 }
             }
             di_acc.stats.w = z_di;
-            uc_optix::di_finalize_reservoir(di_acc, di_ph);
+            uc_optix::di_finalize_reservoir(di_acc, di_ph, di_w_cap);
             total_rad += uc_optix::safe_vec3_di(diC * di_acc.stats.y * sh_di);
         } else {
             di_acc.stats.x = 0.0f;
@@ -3257,7 +3330,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
         di_acc.stats.y = 0.0f;
         di_acc.stats.z = 0.0f;
     }
-    di_acc.stats.w = fminf(di_acc.stats.w, uc_optix::RESTIR_DI_MAX_M);
+    di_acc.stats.w = fminf(di_acc.stats.w, di_m_cap);
     params.di_res_out[out_i] = di_acc;
 
     float3 giL, giC; float giD = 0.0f;
@@ -3278,7 +3351,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
                 float3 nL, nC; float nD = 0.0f;
                 if (uc_optix::gi_eval_target_and_contrib(gi_acc, ns, nV, params.enable_diffuse, params.enable_specular, nL, nD, nC) > 0.0f) {
                     if (dot3(ngN, nL) > 0.001f && dot3(nsN, nL) > 0.001f) {
-                        float jac_k = (nD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, nP, f3(gi_acc.x_s_valid), gi_n_s);
+                        float jac_k = (nD > 5000.0f) ? 1.0f : uc_optix::gi_compute_jacobian(P, nP, f3(gi_acc.x_s_valid), gi_n_s, gi_jac_cap);
                         if (jac_k > 0.0f) {
                             float nd = params.normal_depth_out[sp_n_idx[k]].w;
                             float neps = fmaxf(nd * 0.0005f, 0.002f);
@@ -3290,7 +3363,7 @@ extern "C" __global__ void __raygen__restir_reuse() {
                 }
             }
             gi_acc.state.z = z_gi;
-            uc_optix::gi_finalize_reservoir(gi_acc, gi_ph);
+            uc_optix::gi_finalize_reservoir(gi_acc, gi_ph, gi_w_cap);
             total_rad += uc_optix::safe_vec3_di(giC * gi_acc.state.x * sh_gi);
         } else {
             uc_optix::gi_set_wsum(gi_acc, 0.0f);
@@ -3307,16 +3380,23 @@ extern "C" __global__ void __raygen__restir_reuse() {
 
     if (params.firefly_clamp > 0.1f) {
         float lum = uc_optix::di_lum(total_rad);
-        float lim = fmaxf(params.firefly_clamp * 4.0f, 16.0f);
+        float lim = is_inter
+            ? fminf(fmaxf(params.firefly_clamp * 1.5f, 4.0f), 12.0f)
+            : fmaxf(params.firefly_clamp * 2.5f, 16.0f);
         if (lum > lim && isfinite(lum)) total_rad *= lim / lum;
     }
     total_rad = uc_optix::safe_vec3_di(total_rad);
 
-    // Demodulated irradiance for 5.3 CUDA SVGF (protect against dark albedos)
+    // Demodulated irradiance for 5.3 CUDA SVGF (protect against dark albedos and cap extreme demod spikes)
     if (params.demod_out) {
         float3 alb_eff = make_float3(fmaxf(f3(params.albedo_out[out_i]).x, 0.03f), fmaxf(f3(params.albedo_out[out_i]).y, 0.03f), fmaxf(f3(params.albedo_out[out_i]).z, 0.03f));
         float3 demod = make_float3(total_rad.x / alb_eff.x, total_rad.y / alb_eff.y, total_rad.z / alb_eff.z);
         demod = uc_optix::safe_vec3_di(demod);
+        float demod_l = uc_optix::di_lum(demod);
+        float max_dem_l = is_inter ? 32.0f : 96.0f;
+        if (demod_l > max_dem_l && isfinite(demod_l)) {
+            demod *= max_dem_l / demod_l;
+        }
         params.demod_out[out_i] = uc_optix::pack_h4(demod.x, demod.y, demod.z, 1.0f);
     }
 

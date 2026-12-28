@@ -1862,7 +1862,9 @@ bool OptixSceneManager::run_cuda_svgf(
     bool has_prev_frame,
     bool reset_history,
     bool use_restir_demod,
-    std::string& out_error
+    std::string& out_error,
+    uint32_t sample_count,
+    bool interactive_mode
 ) {
     if (!session_ || !session_->ctx_state().initialized()
         || !fn_svgf_temporal_ || !fn_svgf_atrous_ || !fn_svgf_remod_) {
@@ -1886,6 +1888,7 @@ bool OptixSceneManager::run_cuda_svgf(
     uint64_t alb_ptr = session_->albedo_dev_ptr();
     uint64_t gbuf_ptr = session_->normal_depth_dev_ptr();
     uint64_t mot_ptr = session_->motion_dev_ptr();
+    uint64_t prev_nd_ptr = session_->svgf_prev_nd_dev_ptr();
     uint64_t hist_i_in = session_->svgf_hist_illum_dev_ptr(cur_hist);
     uint64_t hist_m_in = session_->svgf_hist_mom_dev_ptr(cur_hist);
     uint64_t hist_i_out = session_->svgf_hist_illum_dev_ptr(nxt_hist);
@@ -1899,24 +1902,36 @@ bool OptixSceneManager::run_cuda_svgf(
     int i_reset = reset_history ? 1 : 0;
     uint32_t w_u = width;
     uint32_t h_u = height;
+    uint32_t sc_u = sample_count;
+    int i_inter = interactive_mode ? 1 : 0;
 
     unsigned int bx = (w_u + 15u) / 16u;
     unsigned int by = (h_u + 15u) / 16u;
 
     void* t_args[] = {
-        &demod_ptr, &color_ptr, &alb_ptr, &gbuf_ptr, &mot_ptr,
+        &demod_ptr, &color_ptr, &alb_ptr, &gbuf_ptr, &mot_ptr, &prev_nd_ptr,
         &hist_i_in, &hist_m_in, &hist_i_out, &hist_m_out, &ping0,
-        &w_u, &h_u, &i_has_demod, &i_has_prev, &i_reset
+        &w_u, &h_u, &i_has_demod, &i_has_prev, &i_reset, &sc_u, &i_inter
     };
     if (cuLaunchKernel(fn_svgf_temporal_, bx, by, 1, 16, 16, 1, 0, st, t_args, nullptr) != CUDA_SUCCESS) {
         out_error = "cuLaunchKernel(svgf_temporal_accumulate_kernel) failed";
         return false;
     }
 
-    const int steps[5] = {1, 2, 4, 8, 16};
+    int steps[4] = {1, 2, 4, 8};
+    int num_passes = 4;
+    if (!interactive_mode) {
+        if (sample_count >= 24u) {
+            steps[0] = 1; steps[1] = 2;
+            num_passes = 2;
+        } else if (sample_count >= 8u) {
+            steps[0] = 1; steps[1] = 2; steps[2] = 4;
+            num_passes = 3;
+        }
+    }
     uint64_t src_p = ping0;
     uint64_t dst_p = ping1;
-    for (int pass = 0; pass < 5; ++pass) {
+    for (int pass = 0; pass < num_passes; ++pass) {
         int step_sz = steps[pass];
         void* a_args[] = {&src_p, &gbuf_ptr, &alb_ptr, &spec_alb_ptr, &dst_p, &w_u, &h_u, &step_sz};
         if (cuLaunchKernel(fn_svgf_atrous_, bx, by, 1, 16, 16, 1, 0, st, a_args, nullptr) != CUDA_SUCCESS) {
@@ -1927,12 +1942,23 @@ bool OptixSceneManager::run_cuda_svgf(
         src_p = dst_p;
         dst_p = tmp;
     }
-    // After 5 passes, final filtered demod buffer is in `src_p` (ping1)
     uint32_t npix_u = w_u * h_u;
     void* r_args[] = {&src_p, &alb_ptr, &color_ptr, &out_ptr, &npix_u};
     if (cuLaunchKernel(fn_svgf_remod_, (npix_u + 255u) / 256u, 1, 1, 256, 1, 1, 0, st, r_args, nullptr) != CUDA_SUCCESS) {
         out_error = "cuLaunchKernel(svgf_remodulate_kernel) failed";
         return false;
+    }
+
+    // Snapshot current packed normal/depth from render_frame() so next SVGF temporal pass can validate 2x2 taps
+    uint64_t cur_packed_nd = session_->prev_normal_depth_dev_ptr();
+    if (prev_nd_ptr && cur_packed_nd) {
+        cudaMemcpyAsync(
+            reinterpret_cast<void*>(prev_nd_ptr),
+            reinterpret_cast<const void*>(cur_packed_nd),
+            static_cast<size_t>(npix_u) * sizeof(uint2),
+            cudaMemcpyDeviceToDevice,
+            st
+        );
     }
 
     if (out_gl_tex_id != 0) {

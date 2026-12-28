@@ -574,6 +574,28 @@ NB_MODULE(usd_composer_native, m) {
                     lp.prev_view_proj[r] = make_float4(pv[r * 4], pv[r * 4 + 1], pv[r * 4 + 2], pv[r * 4 + 3]);
                 }
             }
+            for (int r = 0; r < 4; ++r) {
+                lp.prev_inv_view[r] = lp.inv_view[r];
+                lp.prev_inv_proj[r] = lp.inv_proj[r];
+            }
+            if (state.contains("prev_inv_view")) {
+                auto piv = nb::cast<nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu>>(state["prev_inv_view"]);
+                if (piv.shape(0) >= 4 && piv.shape(1) >= 4) {
+                    const float* p = piv.data();
+                    for (int r = 0; r < 4; ++r) {
+                        lp.prev_inv_view[r] = make_float4(p[r * 4], p[r * 4 + 1], p[r * 4 + 2], p[r * 4 + 3]);
+                    }
+                }
+            }
+            if (state.contains("prev_inv_proj")) {
+                auto pip = nb::cast<nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu>>(state["prev_inv_proj"]);
+                if (pip.shape(0) >= 4 && pip.shape(1) >= 4) {
+                    const float* p = pip.data();
+                    for (int r = 0; r < 4; ++r) {
+                        lp.prev_inv_proj[r] = make_float4(p[r * 4], p[r * 4 + 1], p[r * 4 + 2], p[r * 4 + 3]);
+                    }
+                }
+            }
             if (state.contains("prev_eye_pos")) {
                 auto pep = nb::cast<nb::tuple>(state["prev_eye_pos"]);
                 if (pep.size() < 3) {
@@ -715,18 +737,20 @@ NB_MODULE(usd_composer_native, m) {
             uint32_t height,
             bool has_prev_frame,
             bool reset_history,
-            bool use_restir_demod
+            bool use_restir_demod,
+            uint32_t sample_count,
+            bool interactive_mode
         ) {
             std::string err;
             bool ok = false;
             {
                 nb::gil_scoped_release gil_rel;
-                ok = self.run_cuda_svgf(out_gl_tex_id, width, height, has_prev_frame, reset_history, use_restir_demod, err);
+                ok = self.run_cuda_svgf(out_gl_tex_id, width, height, has_prev_frame, reset_history, use_restir_demod, err, sample_count, interactive_mode);
             }
             if (!ok) {
                 throw std::runtime_error(err);
             }
-        }, nb::arg("out_gl_tex_id"), nb::arg("width"), nb::arg("height"), nb::arg("has_prev_frame"), nb::arg("reset_history"), nb::arg("use_restir_demod"))
+        }, nb::arg("out_gl_tex_id"), nb::arg("width"), nb::arg("height"), nb::arg("has_prev_frame"), nb::arg("reset_history"), nb::arg("use_restir_demod"), nb::arg("sample_count") = 0, nb::arg("interactive_mode") = false)
         .def("read_svgf_buffer", [](uc_optix::OptixSceneManager& self, uint32_t width, uint32_t height) {
             size_t n = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
             float* buf = new float[n];

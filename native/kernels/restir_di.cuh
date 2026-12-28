@@ -5,6 +5,7 @@
 namespace uc_optix {
 
 static constexpr float RESTIR_DI_MAX_M = 20.0f;
+static constexpr float RESTIR_DI_MAX_M_INTERACTIVE = 4.0f;
 
 __forceinline__ __device__ float di_lum(const float3& c) {
     float lum = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
@@ -236,11 +237,11 @@ __forceinline__ __device__ bool di_update_reservoir(
     return false;
 }
 
-__forceinline__ __device__ void di_finalize_reservoir(ReSTIRDIReservoir& res, float target_p) {
+__forceinline__ __device__ void di_finalize_reservoir(ReSTIRDIReservoir& res, float target_p, float max_w = 500.0f) {
     res.stats.z = (isfinite(target_p) && target_p > 0.0f) ? target_p : 0.0f;
     float denom = res.stats.z * fmaxf(res.stats.w, 1.0f);
     float w_out = (res.stats.z > 1e-8f && isfinite(res.stats.x)) ? (res.stats.x / fmaxf(denom, 1e-12f)) : 0.0f;
-    res.stats.y = (isfinite(w_out) && w_out > 0.0f) ? fminf(w_out, 500.0f) : 0.0f;
+    res.stats.y = (isfinite(w_out) && w_out > 0.0f) ? fminf(w_out, max_w) : 0.0f;
 }
 
 }  // namespace uc_optix

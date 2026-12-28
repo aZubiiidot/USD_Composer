@@ -2394,11 +2394,15 @@ class GPUPathTracer:
                         reset_temporal=bool(self._temporal_reset_pending),
                     )
                     self._last_gpu_ms = max(0.0, (time.perf_counter() - t_opt0) * 1000.0)
+                    denoise_mode_chk = str(getattr(self, "rtx_denoiser_mode", "auto") or "auto").lower()
+                    eff_min_smp = max(1, int(self.adaptive_min_samples))
+                    if rtx_mode and getattr(self, "rtx_enable_restir", True) and denoise_mode_chk == "auto":
+                        eff_min_smp = max(eff_min_smp, 48)
                     if (
                         active_px == 0
                         and self.adaptive_sampling
                         and not interactive_now
-                        and (self.sample_count + spf) >= max(1, int(self.adaptive_min_samples))
+                        and (self.sample_count + spf) >= eff_min_smp
                     ):
                         self.is_converged = True
                     optix_rendered = True
@@ -2431,8 +2435,16 @@ class GPUPathTracer:
 
         if use_oidn_mode and not interactive_now:
             is_final = bool(self.is_converged or self.sample_count >= target_samples)
-            # In "auto" mode, defer expensive OIDN until final convergence; progressive samples use ~9ms CUDA SVGF
-            should_run_oidn_now = bool(is_final or denoise_mode == "oidn")
+            oidn_min_smp = min(4, target_samples)
+            is_oidn_milestone = bool(
+                self.sample_count >= oidn_min_smp
+                and (
+                    self.sample_count in (4, 8, 16, 32, 64, 128)
+                    or (self.sample_count % 32 == 0)
+                )
+            )
+            # In "auto" mode, defer expensive OIDN until final convergence; in "oidn" mode run at >=4 SPP milestones / final.
+            should_run_oidn_now = bool(is_final or (denoise_mode == "oidn" and is_oidn_milestone))
             used_zero_copy_oidn = False
             if should_run_oidn_now:
                 s_key = getattr(self.oidn_denoiser, "_shared_key", None)
@@ -2479,7 +2491,7 @@ class GPUPathTracer:
                             self._oidn_tex_valid = True
                             self._oidn_last_sample = int(done_smp)
 
-                    if self.sample_count >= 1 and not self.oidn_denoiser.is_busy():
+                    if self.sample_count >= oidn_min_smp and not self.oidn_denoiser.is_busy():
                         should_submit = (self._oidn_last_submitted_sample != self.sample_count)
                         if should_submit:
                             GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 4)
@@ -2518,6 +2530,8 @@ class GPUPathTracer:
                     rt_h,
                     use_restir_demod=bool(getattr(self, "rtx_enable_restir", True)),
                     reset_history=bool(self._temporal_reset_pending or (not interactive_now and self.sample_count <= spf)),
+                    sample_count=int(self.sample_count),
+                    interactive_mode=bool(interactive_now),
                 )
             ):
                 display_tex = self._denoise_texs[0]

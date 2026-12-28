@@ -159,13 +159,18 @@ def estimate_rtx_vram_requirement(
     est_bytes = tri_bytes + tex_bytes + aov_bytes
 
     recommended_rtx_scale_cap = 1.0
-    # High-DPI / >2.5M px or tight free VRAM (<2.5 GB) 8 GB ReSTIR safeguard
-    tight_headroom = (effective_free_b > 0 and (effective_free_b - est_bytes) < 2_500 * 1024 * 1024)
-    tight_live_free = (free_b > 0 and reclaimable_rtx_bytes == 0 and free_b < 2_500 * 1024 * 1024)
+    # Only enforce downscale when VRAM headroom is genuinely tight (keep normal 1080p/1440p native crisp)
+    tight_headroom = (effective_free_b > 0 and (effective_free_b - est_bytes) < 1_600 * 1024 * 1024)
+    tight_live_free = (free_b > 0 and reclaimable_rtx_bytes == 0 and free_b < 2_200 * 1024 * 1024)
     gpu_is_8gb_class = (total_b <= 0 or total_b <= 9_500 * 1024 * 1024)
-    high_dpi_restir = (restir_on and px_count > 2_500_000 and gpu_is_8gb_class)
-    if restir_on and (high_dpi_restir or ((tight_headroom or tight_live_free) and px_count >= 900_000)):
-        target_cap = 0.75 if (px_count > 3_500_000 or (effective_free_b > 0 and (effective_free_b - est_bytes) < 1_800 * 1024 * 1024)) else 0.80
+    extreme_4k_restir = (
+        restir_on
+        and px_count > 5_000_000
+        and gpu_is_8gb_class
+        and (effective_free_b > 0 and (effective_free_b - est_bytes) < 2_200 * 1024 * 1024)
+    )
+    if restir_on and (extreme_4k_restir or ((tight_headroom or tight_live_free) and px_count >= 900_000)):
+        target_cap = 0.75 if (px_count > 3_500_000 or (effective_free_b > 0 and (effective_free_b - est_bytes) < 1_200 * 1024 * 1024)) else 0.80
         recommended_rtx_scale_cap = float(target_cap)
         est_bytes = tri_bytes + tex_bytes + int(float(aov_bytes) * (recommended_rtx_scale_cap * recommended_rtx_scale_cap))
     if effective_free_b > 0:
@@ -305,6 +310,8 @@ class OptixPathTracerEngine:
         self.tex_res_cap: int = 4096
         self.last_mdl_ptx_cache_hit: bool = False
         self._prev_view_proj: Optional[np.ndarray] = None
+        self._prev_inv_view: Optional[np.ndarray] = None
+        self._prev_inv_proj: Optional[np.ndarray] = None
         self._prev_eye_pos: Optional[Tuple[float, float, float]] = None
         self._prev_wh: Tuple[int, int] = (0, 0)
         self._svgf_wh: Tuple[int, int] = (0, 0)
@@ -1312,7 +1319,14 @@ class OptixPathTracerEngine:
             "spf": int(spf),
             "max_bounces": max(1, int(pt.max_bounces)),
             "adaptive_sampling": 1 if (pt.adaptive_sampling and not interactive_now) else 0,
-            "adaptive_min_samples": max(4, int(pt.adaptive_min_samples)),
+            "adaptive_min_samples": (
+                max(48, int(pt.adaptive_min_samples))
+                if (
+                    bool(getattr(pt, "rtx_enable_restir", True))
+                    and str(getattr(pt, "rtx_denoiser_mode", "auto") or "auto").strip().lower() == "auto"
+                )
+                else max(4, int(pt.adaptive_min_samples))
+            ),
             "adaptive_threshold": max(0.001, float(pt.adaptive_threshold)),
             "firefly_clamp": float(pt.firefly_clamp),
             "frame_seed": float((time.perf_counter() * 100.0) % 1000.0),
@@ -1360,6 +1374,8 @@ class OptixPathTracerEngine:
             and self._prev_wh == cur_wh
         )
         state_dict["prev_view_proj"] = self._prev_view_proj if has_prev else cur_vp
+        state_dict["prev_inv_view"] = self._prev_inv_view if (has_prev and self._prev_inv_view is not None) else iv_c
+        state_dict["prev_inv_proj"] = self._prev_inv_proj if (has_prev and self._prev_inv_proj is not None) else ip_c
         state_dict["prev_eye_pos"] = self._prev_eye_pos if has_prev else (float(eye_c[0]), float(eye_c[1]), float(eye_c[2]))
         state_dict["has_prev_frame"] = 1 if has_prev else 0
         state_dict["enable_restir"] = 1 if getattr(pt, "rtx_enable_restir", True) else 0
@@ -1389,6 +1405,8 @@ class OptixPathTracerEngine:
             int(ies_lut_id or 0),
         ))
         self._prev_view_proj = cur_vp.copy()
+        self._prev_inv_view = iv_c.copy()
+        self._prev_inv_proj = ip_c.copy()
         self._prev_eye_pos = (float(eye_c[0]), float(eye_c[1]), float(eye_c[2]))
         self._prev_wh = cur_wh
         self._restir_frame_index += 1
@@ -1411,8 +1429,10 @@ class OptixPathTracerEngine:
         h: int,
         use_restir_demod: bool = True,
         reset_history: bool = False,
+        sample_count: int = 0,
+        interactive_mode: bool = False,
     ) -> bool:
-        """Runs CUDA Temporal + 5-Pass À-Trous SVGF + Remodulation in VRAM and copies to GL texture."""
+        """Runs CUDA Temporal + Adaptive À-Trous SVGF + Remodulation in VRAM and copies to GL texture."""
         if not self._initialized or self._scene_mgr is None or not svgf_gl_tex_id or w <= 0 or h <= 0:
             return False
         cur_wh = (int(w), int(h))
@@ -1425,6 +1445,8 @@ class OptixPathTracerEngine:
                 has_prev,
                 bool(reset_history),
                 bool(use_restir_demod),
+                int(max(0, int(sample_count))),
+                bool(interactive_mode),
             )
             self._svgf_wh = cur_wh
             return True

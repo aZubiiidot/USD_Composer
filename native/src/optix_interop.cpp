@@ -98,6 +98,7 @@ void OptixInteropSession::free_svgf_buffers() {
         if (d_svgf_ping_[i]) { cudaFree(reinterpret_cast<void*>(d_svgf_ping_[i])); d_svgf_ping_[i] = 0; }
     }
     if (d_svgf_out_) { cudaFree(reinterpret_cast<void*>(d_svgf_out_)); d_svgf_out_ = 0; }
+    if (d_svgf_prev_nd_) { cudaFree(reinterpret_cast<void*>(d_svgf_prev_nd_)); d_svgf_prev_nd_ = 0; }
     svgf_w_ = 0;
     svgf_h_ = 0;
 }
@@ -115,18 +116,21 @@ bool OptixInteropSession::ensure_svgf_buffers(uint32_t width, uint32_t height, s
     const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
     const size_t h4_bytes = npix * sizeof(ushort4);
     const size_t f2_bytes = npix * sizeof(float2);
+    const size_t nd_bytes = npix * sizeof(uint2);
 
     void* p_hi0 = nullptr; void* p_hi1 = nullptr;
     void* p_hm0 = nullptr; void* p_hm1 = nullptr;
     void* p_pg0 = nullptr; void* p_pg1 = nullptr;
     void* p_out = nullptr;
+    void* p_pnd = nullptr;
     if (cudaMalloc(&p_hi0, h4_bytes) != cudaSuccess
         || cudaMalloc(&p_hi1, h4_bytes) != cudaSuccess
         || cudaMalloc(&p_hm0, f2_bytes) != cudaSuccess
         || cudaMalloc(&p_hm1, f2_bytes) != cudaSuccess
         || cudaMalloc(&p_pg0, h4_bytes) != cudaSuccess
         || cudaMalloc(&p_pg1, h4_bytes) != cudaSuccess
-        || cudaMalloc(&p_out, h4_bytes) != cudaSuccess) {
+        || cudaMalloc(&p_out, h4_bytes) != cudaSuccess
+        || cudaMalloc(&p_pnd, nd_bytes) != cudaSuccess) {
         if (p_hi0) cudaFree(p_hi0);
         if (p_hi1) cudaFree(p_hi1);
         if (p_hm0) cudaFree(p_hm0);
@@ -134,6 +138,7 @@ bool OptixInteropSession::ensure_svgf_buffers(uint32_t width, uint32_t height, s
         if (p_pg0) cudaFree(p_pg0);
         if (p_pg1) cudaFree(p_pg1);
         if (p_out) cudaFree(p_out);
+        if (p_pnd) cudaFree(p_pnd);
         out_error = "cudaMalloc failed allocating CUDA SVGF buffers";
         return false;
     }
@@ -145,6 +150,7 @@ bool OptixInteropSession::ensure_svgf_buffers(uint32_t width, uint32_t height, s
     d_svgf_ping_[0] = reinterpret_cast<CUdeviceptr>(p_pg0);
     d_svgf_ping_[1] = reinterpret_cast<CUdeviceptr>(p_pg1);
     d_svgf_out_ = reinterpret_cast<CUdeviceptr>(p_out);
+    d_svgf_prev_nd_ = reinterpret_cast<CUdeviceptr>(p_pnd);
 
     cudaStream_t st = ctx_.stream();
     cudaMemsetAsync(p_hi0, 0, h4_bytes, st);
@@ -154,6 +160,7 @@ bool OptixInteropSession::ensure_svgf_buffers(uint32_t width, uint32_t height, s
     cudaMemsetAsync(p_pg0, 0, h4_bytes, st);
     cudaMemsetAsync(p_pg1, 0, h4_bytes, st);
     cudaMemsetAsync(p_out, 0, h4_bytes, st);
+    cudaMemsetAsync(p_pnd, 0, nd_bytes, st);
     svgf_w_ = width;
     svgf_h_ = height;
     return true;
@@ -195,7 +202,7 @@ size_t OptixInteropSession::aov_vram_bytes() const {
     }
     if (d_svgf_out_ && svgf_w_ > 0 && svgf_h_ > 0) {
         const size_t npix = static_cast<size_t>(svgf_w_) * static_cast<size_t>(svgf_h_);
-        total += npix * (sizeof(ushort4) * 5u + sizeof(float2) * 2u);
+        total += npix * (sizeof(ushort4) * 5u + sizeof(float2) * 2u + (d_svgf_prev_nd_ ? sizeof(uint2) : 0u));
     }
     return total;
 }

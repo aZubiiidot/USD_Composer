@@ -377,6 +377,10 @@ struct __align__(16) OptixLaunchParams {
     // Package 5A: Viewport Show menu parity flags
     uint32_t show_textures;
     uint32_t show_meshes;
+
+    // Package 5B: Previous camera inverse transforms for temporal GI Jacobian reconstruction
+    float4 prev_inv_view[4];
+    float4 prev_inv_proj[4];
 };
 
 struct alignas(OPTIX_SBT_ALIGN) RayGenSbtData {

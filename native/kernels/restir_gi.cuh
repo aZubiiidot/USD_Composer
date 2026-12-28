@@ -19,7 +19,8 @@ __forceinline__ __device__ float gi_compute_jacobian(
     const float3& x_v_cur,
     const float3& x_v_other,
     const float3& x_s,
-    const float3& n_s
+    const float3& n_s,
+    float max_jac = 3.0f
 ) {
     float3 d_cur = make_float3(x_v_cur.x - x_s.x, x_v_cur.y - x_s.y, x_v_cur.z - x_s.z);
     float3 d_oth = make_float3(x_v_other.x - x_s.x, x_v_other.y - x_s.y, x_v_other.z - x_s.z);
@@ -38,7 +39,7 @@ __forceinline__ __device__ float gi_compute_jacobian(
     }
     float jac = (cos_cur / fmaxf(cos_oth, 1e-4f)) * (dist2_oth / fmaxf(dist2_cur, 1e-4f));
     if (!isfinite(jac)) return 0.0f;
-    return fminf(fmaxf(jac, 0.0f), 8.0f);
+    return fminf(fmaxf(jac, 0.0f), max_jac);
 }
 
 __forceinline__ __device__ float gi_eval_target_and_contrib(
@@ -103,12 +104,12 @@ __forceinline__ __device__ bool gi_update_reservoir(
     return false;
 }
 
-__forceinline__ __device__ void gi_finalize_reservoir(ReSTIRGIReservoir& res, float target_p) {
+__forceinline__ __device__ void gi_finalize_reservoir(ReSTIRGIReservoir& res, float target_p, float max_w = 250.0f) {
     res.state.y = (isfinite(target_p) && target_p > 0.0f) ? target_p : 0.0f;
     float denom = res.state.y * fmaxf(res.state.z, 1.0f);
     float wsum = gi_get_wsum(res);
     float w_out = (res.state.y > 1e-8f && isfinite(wsum)) ? (wsum / fmaxf(denom, 1e-12f)) : 0.0f;
-    res.state.x = (isfinite(w_out) && w_out > 0.0f) ? fminf(w_out, 250.0f) : 0.0f;
+    res.state.x = (isfinite(w_out) && w_out > 0.0f) ? fminf(w_out, max_w) : 0.0f;
 }
 
 }  // namespace uc_optix

@@ -176,6 +176,7 @@ public:
     uint64_t svgf_hist_mom_dev_ptr(int idx) const { return static_cast<uint64_t>(d_svgf_hist_mom_[idx & 1]); }
     uint64_t svgf_ping_dev_ptr(int idx) const { return static_cast<uint64_t>(d_svgf_ping_[idx & 1]); }
     uint64_t svgf_out_dev_ptr() const { return static_cast<uint64_t>(d_svgf_out_); }
+    uint64_t svgf_prev_nd_dev_ptr() const { return static_cast<uint64_t>(d_svgf_prev_nd_); }
     uint32_t aov_width() const { return aov_w_; }
     uint32_t aov_height() const { return aov_h_; }
 
@@ -232,6 +233,7 @@ private:
     CUdeviceptr d_svgf_hist_mom_[2] = {0, 0};
     CUdeviceptr d_svgf_ping_[2] = {0, 0};
     CUdeviceptr d_svgf_out_ = 0;
+    CUdeviceptr d_svgf_prev_nd_ = 0;
     uint32_t svgf_w_ = 0;
     uint32_t svgf_h_ = 0;
 
@@ -425,7 +427,9 @@ public:
         bool has_prev_frame,
         bool reset_history,
         bool use_restir_demod,
-        std::string& out_error
+        std::string& out_error,
+        uint32_t sample_count = 0,
+        bool interactive_mode = false
     );
     bool read_svgf_buffer(uint32_t width, uint32_t height, float* out_rgba4, std::string& out_error);
 
