@@ -9,12 +9,15 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
+    QFrame,
     QTreeWidget,
     QTreeWidgetItem,
     QHeaderView,
     QComboBox,
     QLabel,
     QLineEdit,
+    QToolButton,
+    QSizePolicy,
     QAbstractItemView,
     QApplication,
     QSplitter,
@@ -540,11 +543,60 @@ class SceneGraphTree(QWidget):
 
         self.search_edit = QLineEdit(self)
         self.search_edit.setFixedHeight(20)
+        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setPlaceholderText("Filter prims...")
         self.search_edit.textChanged.connect(self._apply_filter)
         filter_bar.addWidget(self.search_edit)
 
+        self.btn_reset_filter = QToolButton(left_pane)
+        self.btn_reset_filter.setText("Reset")
+        self.btn_reset_filter.setFixedHeight(20)
+        self.btn_reset_filter.setToolTip("Clear active Kind, Type, and Search filters")
+        self.btn_reset_filter.clicked.connect(self.reset_filters)
+        filter_bar.addWidget(self.btn_reset_filter)
+
         layout.addLayout(filter_bar)
+
+        # Active Filter Warning Strip (hidden unless filtering is active)
+        self.filter_status_bar = QFrame(left_pane)
+        self.filter_status_bar.setObjectName("OutlinerFilterStatusBar")
+        self.filter_status_bar.setFixedHeight(23)
+        self.filter_status_bar.setStyleSheet(
+            "QFrame#OutlinerFilterStatusBar {"
+            " background-color: rgba(245, 158, 11, 0.14);"
+            " border: 1px solid rgba(245, 158, 11, 0.35);"
+            " border-left: 3px solid #f59e0b;"
+            " border-radius: 2px;"
+            "}"
+        )
+        status_hl = QHBoxLayout(self.filter_status_bar)
+        status_hl.setContentsMargins(6, 1, 4, 1)
+        status_hl.setSpacing(6)
+
+        self.filter_status_label = QLabel("", self.filter_status_bar)
+        self.filter_status_label.setMinimumWidth(0)
+        self.filter_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.filter_status_label.setStyleSheet(
+            "QLabel { color: #fcd34d; font-size: 8pt; background: transparent; border: none; }"
+        )
+        status_hl.addWidget(self.filter_status_label, 1)
+
+        self.btn_status_reset_filter = QToolButton(self.filter_status_bar)
+        self.btn_status_reset_filter.setText("Reset")
+        self.btn_status_reset_filter.setFixedHeight(17)
+        self.btn_status_reset_filter.setToolTip("Reset all Scene Graph Tree filters")
+        self.btn_status_reset_filter.setStyleSheet(
+            "QToolButton {"
+            " background-color: #3a2614; color: #f59e0b; border: 1px solid #e57e25;"
+            " border-radius: 2px; padding: 0px 6px; font-size: 8pt; font-weight: bold;"
+            "}"
+            "QToolButton:hover { background-color: #e57e25; color: #1a1a1a; }"
+        )
+        self.btn_status_reset_filter.clicked.connect(self.reset_filters)
+        status_hl.addWidget(self.btn_status_reset_filter, 0)
+
+        self.filter_status_bar.setVisible(False)
+        layout.addWidget(self.filter_status_bar)
 
         # Tree view with structural hierarchy lines
         self.setMinimumWidth(0)
@@ -589,6 +641,7 @@ class SceneGraphTree(QWidget):
         self._expanded_paths = {"/"}
         self._prim_items_map = {}
         self._had_filter = False
+        self._update_filter_ui_state(False, "All", "All Types", "", 0, 0)
         layout.addWidget(self.tree)
 
         from usd_composer.ui.scene_graph.details_panel import SceneGraphDetails
@@ -981,8 +1034,7 @@ class SceneGraphTree(QWidget):
                         placeholder = QTreeWidgetItem(it)
                         placeholder.setData(0, Qt.UserRole, "__lazy_placeholder__")
 
-            if self.search_edit.text().strip() or self.kind_filter_combo.currentText() != "All" or self.type_filter_combo.currentText() != "All Types":
-                self._apply_filter()
+            self._apply_filter()
         finally:
             self.tree.blockSignals(False)
             self.tree.setUpdatesEnabled(True)
@@ -1015,6 +1067,7 @@ class SceneGraphTree(QWidget):
             if not stage:
                 self._expanded_paths = {"/"}
                 self.details_panel.inspect_prims([])
+                self._apply_filter()
                 return
 
             root_item = QTreeWidgetItem(self.tree)
@@ -1038,8 +1091,7 @@ class SceneGraphTree(QWidget):
             for prim in root_prims:
                 self._add_prim_item_hierarchical(prim, root_item, prim_items_map)
 
-            if self.search_edit.text().strip() or self.kind_filter_combo.currentText() != "All" or self.type_filter_combo.currentText() != "All Types":
-                self._apply_filter()
+            self._apply_filter()
         finally:
             self.tree.blockSignals(False)
             self.tree.setUpdatesEnabled(True)
@@ -1520,14 +1572,92 @@ class SceneGraphTree(QWidget):
         show_more_item.setData(0, Qt.UserRole + 4, has_overflow_matches)
         return has_overflow_matches
 
+    def reset_filters(self):
+        """Reset all Scene Graph Tree filters to defaults in one atomic update."""
+        self.kind_filter_combo.blockSignals(True)
+        self.type_filter_combo.blockSignals(True)
+        self.search_edit.blockSignals(True)
+        try:
+            self.kind_filter_combo.setCurrentText("All")
+            self.type_filter_combo.setCurrentText("All Types")
+            self.search_edit.clear()
+        finally:
+            self.kind_filter_combo.blockSignals(False)
+            self.type_filter_combo.blockSignals(False)
+            self.search_edit.blockSignals(False)
+        self._apply_filter()
+
+    def _update_filter_ui_state(
+        self,
+        is_filtering: bool,
+        kind_filter: str,
+        type_filter: str,
+        search_raw: str,
+        shown_count: int,
+        hidden_count: int,
+    ):
+        kind_active = kind_filter != "All"
+        type_active = hasattr(self, "type_filter_combo") and type_filter != "All Types"
+        search_active = bool(search_raw)
+
+        self.kind_filter_combo.setStyleSheet(
+            "QComboBox { border: 1px solid #e57e25; }" if kind_active else ""
+        )
+        if hasattr(self, "type_filter_combo"):
+            self.type_filter_combo.setStyleSheet(
+                "QComboBox { border: 1px solid #e57e25; }" if type_active else ""
+            )
+        self.search_edit.setStyleSheet(
+            "QLineEdit { border: 1px solid #e57e25; }" if search_active else ""
+        )
+
+        self.btn_reset_filter.setEnabled(is_filtering)
+        if is_filtering:
+            self.btn_reset_filter.setStyleSheet(
+                "QToolButton {"
+                " background-color: #3a2614; color: #f59e0b; border: 1px solid #e57e25;"
+                " border-radius: 2px; padding: 0px 6px; font-weight: bold;"
+                "}"
+                "QToolButton:hover { background-color: #e57e25; color: #1a1a1a; }"
+            )
+            criteria: List[str] = []
+            if kind_active:
+                criteria.append(f"Kind: {kind_filter}")
+            if type_active:
+                criteria.append(f"Type: {type_filter}")
+            if search_active:
+                criteria.append(f"Search: '{search_raw}'")
+            criteria_str = ", ".join(criteria)
+            status_text = (
+                f"Filter active: {shown_count} shown / {hidden_count} hidden  [{criteria_str}]"
+            )
+            self.filter_status_label.setText(status_text)
+            self.filter_status_label.setToolTip(status_text)
+            self.filter_status_bar.setVisible(True)
+        else:
+            self.btn_reset_filter.setStyleSheet(
+                "QToolButton {"
+                " background-color: #262626; color: #666666; border: 1px solid #383838;"
+                " border-radius: 2px; padding: 0px 6px;"
+                "}"
+            )
+            self.filter_status_label.setText("")
+            self.filter_status_label.setToolTip("")
+            self.filter_status_bar.setVisible(False)
+
     def _apply_filter(self):
         kind_filter = self.kind_filter_combo.currentText().strip()
         type_filter = self.type_filter_combo.currentText().strip() if hasattr(self, "type_filter_combo") else "All Types"
-        search_query = self.search_edit.text().strip().lower()
+        search_raw = self.search_edit.text().strip()
+        search_query = search_raw.lower()
         is_filtering = bool(search_query) or (kind_filter != "All") or (type_filter != "All Types")
         if not is_filtering and not getattr(self, "_had_filter", False):
+            self._update_filter_ui_state(False, kind_filter, type_filter, search_raw, 0, 0)
             return
         self._had_filter = is_filtering
+
+        shown_count = 0
+        hidden_count = 0
 
         def _matches_type(item: QTreeWidgetItem) -> bool:
             if type_filter == "All Types":
@@ -1540,12 +1670,20 @@ class SceneGraphTree(QWidget):
             return t_low == type_filter.lower()
 
         def filter_item(item: QTreeWidgetItem) -> bool:
+            nonlocal shown_count, hidden_count
             role = item.data(0, Qt.UserRole)
             if role == "__lazy_placeholder__":
                 return False
             if role == "__show_more__":
                 show_sm = (not is_filtering) or bool(item.data(0, Qt.UserRole + 4))
                 item.setHidden(not show_sm)
+                if is_filtering:
+                    payload = item.data(0, Qt.UserRole + 3)
+                    parent_it = item.parent()
+                    if payload and len(payload) == 3 and parent_it is not None:
+                        _p_path, child_paths, _next_off = payload
+                        materialized_siblings = max(0, parent_it.childCount() - 1)
+                        hidden_count += max(0, len(child_paths) - materialized_siblings)
                 return False
             if is_filtering:
                 self._populate_children_if_needed(item)
@@ -1566,6 +1704,11 @@ class SceneGraphTree(QWidget):
 
             visible = (name_match and kind_match and type_match) or child_matches
             item.setHidden(not visible)
+            if role not in ("/", "__lazy_placeholder__", "__show_more__"):
+                if visible:
+                    shown_count += 1
+                else:
+                    hidden_count += 1
             if is_filtering:
                 if visible and child_matches:
                     item.setExpanded(True)
@@ -1576,3 +1719,12 @@ class SceneGraphTree(QWidget):
 
         for i in range(self.tree.topLevelItemCount()):
             filter_item(self.tree.topLevelItem(i))
+
+        self._update_filter_ui_state(
+            is_filtering,
+            kind_filter,
+            type_filter,
+            search_raw,
+            shown_count,
+            hidden_count,
+        )

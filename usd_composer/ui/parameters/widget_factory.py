@@ -42,6 +42,7 @@ from usd_composer.ui.parameters.expression_completer import (
     compute_token_replacement,
     handle_autocomplete_keypress,
     populate_autocomplete_popup,
+    resolve_stage_and_version,
     resolve_stage_for_widget,
 )
 
@@ -312,11 +313,16 @@ class HoudiniNumericEdit(ExpressionLineEdit):
         self.setCursor(Qt.ArrowCursor)
 
     def event(self, event):
-        if event.type() == QEvent.KeyPress and self._handle_nav_key(event):
-            return True
+        if event.type() == QEvent.KeyPress:
+            if handle_autocomplete_keypress(self._popup, event):
+                return True
+            if self._handle_nav_key(event):
+                return True
         return super().event(event)
 
     def keyPressEvent(self, event):
+        if handle_autocomplete_keypress(self._popup, event):
+            return
         if not self._handle_nav_key(event):
             super().keyPressEvent(event)
 
@@ -480,7 +486,14 @@ class ColorPickerWidget(QWidget):
 class FilePickerWidget(QWidget):
     valueChanged = Signal(str)
 
-    def __init__(self, default_val: str = "", is_save: bool = False, file_filter: str = "USD Files (*.usd *.usda *.usdc);;All Files (*.*)", parent=None):
+    def __init__(
+        self,
+        default_val: str = "",
+        is_save: bool = False,
+        file_filter: str = "USD Files (*.usd *.usda *.usdc);;All Files (*.*)",
+        allow_prim_paths: bool = False,
+        parent=None,
+    ):
         super().__init__(parent)
         self.is_save = is_save
         self.file_filter = file_filter
@@ -489,7 +502,12 @@ class FilePickerWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
-        self.line_edit = ExpressionLineEdit(default_val, parent=self)
+        self.line_edit = ExpressionLineEdit(
+            default_val,
+            allow_prim_paths=allow_prim_paths,
+            allow_patterns=False,
+            parent=self,
+        )
 
         def _commit():
             self.valueChanged.emit(self.line_edit.get_raw_value())
@@ -908,10 +926,16 @@ class CodeEditorWidget(QPlainTextEdit):
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
         if self._popup is not None and self._popup.isVisible():
-            self._popup.hide()
+            if not self._popup.is_pointer_inside():
+                self._popup.hide()
         if not self._is_resolved_view and self._raw_value != getattr(self, "_focus_initial_raw", self._raw_value):
             self._focus_initial_raw = self._raw_value
             self.valueChanged.emit(self._raw_value)
+
+    def hideEvent(self, event):
+        if self._popup is not None and self._popup.isVisible():
+            self._popup.hide()
+        super().hideEvent(event)
 
     def _on_text_changed(self):
         if not self._is_resolved_view:
@@ -930,10 +954,16 @@ class CodeEditorWidget(QPlainTextEdit):
         if self._popup is None and not any(ch in text_before for ch in AUTOCOMPLETE_TRIGGER_CHARS):
             return
 
-        if populate_autocomplete_popup(self.popup, text_before, self._get_stage()):
+        stage, eval_ver = resolve_stage_and_version(self, self.node)
+        if populate_autocomplete_popup(
+            self.popup,
+            text_before,
+            stage,
+            node=self.node,
+            eval_version=eval_ver,
+        ):
             global_pos = self.mapToGlobal(self.cursorRect().bottomRight() + QPoint(0, 4))
-            self.popup.move(global_pos)
-            self.popup.show()
+            self.popup.show_near_rect(self, anchor_global=global_pos)
             return
 
         if self._popup is not None and self._popup.isVisible():
@@ -946,7 +976,7 @@ class CodeEditorWidget(QPlainTextEdit):
         cursor.insertText(insert_text)
         self._raw_value = self.toPlainText()
         self.valueChanged.emit(self._raw_value)
-        if insert_text.endswith((":", "(")):
+        if insert_text.endswith((":", "(", "/")):
             self._check_autocomplete()
 
     def _insert_completion(self, token: str):
@@ -961,6 +991,18 @@ class CodeEditorWidget(QPlainTextEdit):
         cursor.insertText(insert_text)
         self._raw_value = self.toPlainText()
         self.valueChanged.emit(self._raw_value)
+
+    def event(self, event):
+        if (
+            event.type() == QEvent.KeyPress
+            and event.key() == Qt.Key_Tab
+            and not (event.modifiers() & Qt.ShiftModifier)
+            and self._popup is not None
+            and self._popup.isVisible()
+        ):
+            if handle_autocomplete_keypress(self._popup, event):
+                return True
+        return super().event(event)
 
     def keyPressEvent(self, event):
         if handle_autocomplete_keypress(self._popup, event):
