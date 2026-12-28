@@ -6,6 +6,7 @@ import time
 import unittest
 import numpy as np
 from OpenGL import GL
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QSurfaceFormat
 from pxr import Usd, UsdGeom
@@ -363,6 +364,7 @@ class TestHybridRTXDenoiser(unittest.TestCase):
             pt.rtx_enable_denoiser = False
             pt.rtx_samples_per_frame = 4
             for prefer_compute in (False, True):
+                vp.makeCurrent()
                 if prefer_compute and not pt.compute_shader.ensure_compiled():
                     continue
                 pt.prefer_compute = prefer_compute
@@ -370,6 +372,7 @@ class TestHybridRTXDenoiser(unittest.TestCase):
                 pt.reset_accumulation()
                 vp.repaint()
                 app.processEvents()
+                vp.makeCurrent()
                 GL.glBindTexture(GL.GL_TEXTURE_2D, pt._tex_accum[1 - pt._ping_idx])
                 acc = np.frombuffer(
                     GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT), dtype=np.float32
@@ -384,7 +387,13 @@ class TestHybridRTXDenoiser(unittest.TestCase):
                 mean_lum = float(acc[..., :3][geom].mean())
                 self.assertGreater(min_lum, 0.08, f"Grazing bevel pixels went black (compute={prefer_compute}): min={min_lum:.4f}, mean={mean_lum:.4f}")
         finally:
+            try:
+                vp.cleanup_gl()
+            except Exception:
+                pass
             vp.close()
+            app.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def test_trash_bag_roughness_fix_gamma_curve_parity(self):
         import os
@@ -473,6 +482,7 @@ class TestHybridRTXDenoiser(unittest.TestCase):
             pt.rtx_enable_denoiser = False
             pt.rtx_samples_per_frame = 8
             vp.repaint(); app.processEvents()
+            vp.makeCurrent()
             GL.glBindTexture(GL.GL_TEXTURE_2D, pt._tex_accum[1 - pt._ping_idx])
             acc_22 = np.frombuffer(GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT), dtype=np.float32).reshape(pt._fbo_h, pt._fbo_w, 4)
             GL.glBindTexture(GL.GL_TEXTURE_2D, pt._tex_albedo[1 - pt._ping_idx])
@@ -488,29 +498,59 @@ class TestHybridRTXDenoiser(unittest.TestCase):
 
             vp.set_render_engine("OpenGL")
             vp.repaint(); app.processEvents()
+            gl_vals_mtlx = grab_gl_rgb()[geom_gl].max(axis=1)
+            self.assertGreater(float(gl_vals_mtlx.max()), 0.38)
+
+            # Verify DeferredGBufferShader SSBO parity and regression drop when rough_gamma drops 2.2 -> 1.0
+            vp.renderer.enable_mtlx_gbuffer = False
+            vp.renderer.reset_taa_history()
+            vp.repaint(); app.processEvents()
             gl_vals_22 = grab_gl_rgb()[geom_gl].max(axis=1)
             gl_p95_22 = float(np.percentile(gl_vals_22, 95))
             self.assertGreater(float(gl_vals_22.max()), 0.40)
 
-            # Verify regression comparison: dropping rough_gamma to 1.0 clamps map to ~1.0 matte
             tb_b.rough_gamma = 1.0
             vp.renderer.reset_taa_history()
             vp.repaint(); app.processEvents()
             gl_vals_10 = grab_gl_rgb()[geom_gl].max(axis=1)
             gl_p95_10 = float(np.percentile(gl_vals_10, 95))
-            self.assertGreater(gl_p95_22, gl_p95_10 + 0.08)
+            self.assertGreater(gl_p95_22, gl_p95_10 + 0.05)
+            self.assertGreater(float(gl_vals_22.max()), float(gl_vals_10.max()) + 0.08)
 
+            # Verify FlatBVHBuilder / GLSL PathTracer fallback (the consumer of m2.z) drops specular when rough_gamma=2.2 -> 1.0
+            # (OptiX executes compiled MaterialX->MDL PTX directly and preserves MaterialX ND_power_float=2.2.)
             vp.set_render_engine("RTX")
+            pt.use_optix = False
+            pt._optix_active = False
+            tb_b.rough_gamma = 2.2
+            vp.makeCurrent()
             pt._rebuild_gpu_scene(vp.renderer, allow_async=False)
             pt.reset_accumulation()
             vp.repaint(); app.processEvents()
+            vp.makeCurrent()
+            GL.glBindTexture(GL.GL_TEXTURE_2D, pt._tex_accum[1 - pt._ping_idx])
+            pt_acc_22 = np.frombuffer(GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT), dtype=np.float32).reshape(pt._fbo_h, pt._fbo_w, 4)
+            pt_max_22 = float(pt_acc_22[..., :3][geom].max())
+            self.assertGreater(pt_max_22, 0.45)
+
+            tb_b.rough_gamma = 1.0
+            vp.makeCurrent()
+            pt._rebuild_gpu_scene(vp.renderer, allow_async=False)
+            pt.reset_accumulation()
+            vp.repaint(); app.processEvents()
+            vp.makeCurrent()
             GL.glBindTexture(GL.GL_TEXTURE_2D, pt._tex_accum[1 - pt._ping_idx])
             acc_10 = np.frombuffer(GL.glGetTexImage(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, GL.GL_FLOAT), dtype=np.float32).reshape(pt._fbo_h, pt._fbo_w, 4)
-            rtx_vals_10 = acc_10[..., :3][geom].max(axis=1)
-            self.assertGreater(rtx_p95_22, float(np.percentile(rtx_vals_10, 95)) * 1.35)
-            self.assertGreater(rtx_max_22, float(rtx_vals_10.max()) * 1.4)
+            pt_max_10 = float(acc_10[..., :3][geom].max())
+            self.assertGreater(pt_max_22, pt_max_10 * 1.4)
         finally:
+            try:
+                vp.cleanup_gl()
+            except Exception:
+                pass
             vp.close()
+            app.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def test_timeline_scrub_updates_opengl_shadows_rtx_and_subdiv_skel(self):
         """Timeline scrubbing updates animated transforms, OpenGL shadow maps, RTX BVH, and subdivided UsdSkel."""

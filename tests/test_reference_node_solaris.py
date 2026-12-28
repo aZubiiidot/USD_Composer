@@ -793,12 +793,18 @@ class TestReferenceNodeSolaris(unittest.TestCase):
         from usd_composer.ui.viewport.viewport_widget import GLViewportWidget
 
         vp = GLViewportWidget()
-        self.assertEqual(vp.renderer.subdiv_level, -1)
+        self.assertEqual(vp.renderer.subdiv_level, 0)
         self.assertFalse(vp.renderer.auto_subdiv_active)
 
         panel = ViewportDisplayPanel(vp)
-        self.assertEqual(panel.cmb_subdiv.currentData(), -1)
-        self.assertEqual(panel.cmb_subdiv.currentText(), "Auto (2 if subD)")
+        panel.sync_from_renderer()
+        self.assertEqual(panel.cmb_subdiv.currentData(), 0)
+        self.assertEqual(panel.cmb_subdiv.currentText(), "Level 0")
+        auto_idx = panel.cmb_subdiv.findData(-1)
+        self.assertGreaterEqual(auto_idx, 0)
+        self.assertEqual(panel.cmb_subdiv.itemText(auto_idx), "Auto (0 in GL / 2 in RTX)")
+        panel.cmb_subdiv.setCurrentIndex(auto_idx)
+        self.assertEqual(vp.renderer.subdiv_level, -1)
 
         vp.set_render_engine("Path Tracer")
         self.assertTrue(vp.renderer.auto_subdiv_active)
@@ -865,8 +871,14 @@ class TestReferenceNodeSolaris(unittest.TestCase):
         vp.repaint()
         app.processEvents()
 
-        self.assertTrue(vp.pathtracer.pt_shader.is_valid)
-        self.assertTrue(vp.pathtracer.denoise_shader.is_valid)
+        if vp.pathtracer._use_optix_active():
+            self.assertTrue(vp.pathtracer._optix_active)
+            eng = getattr(vp.pathtracer, "_optix_engine", None)
+            self.assertIsNotNone(eng)
+            self.assertTrue(bool(getattr(eng, "_initialized", False)))
+        else:
+            self.assertTrue(vp.pathtracer.pt_shader.is_valid)
+            self.assertTrue(vp.pathtracer.denoise_shader.is_valid)
         self.assertTrue(vp.pathtracer.display_shader.is_valid)
         self.assertGreaterEqual(vp.pathtracer.sample_count, 1)
 

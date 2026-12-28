@@ -26,20 +26,29 @@ class TestInstancing(unittest.TestCase):
         renderer = UsdStageGLRenderer()
         renderer.rebuild_from_stage(stage, time_code=1.0)
 
-        # Native instances: 6 pillars * 3 subprims (Base, Shaft, Cap) = 18 batches
+        # Native instances: 6 pillars * 3 subprims (Base, Shaft, Cap) = 18 instances across 3 prototype batches
+        def _count_instances(batches, fallback_single: int = 0) -> int:
+            total = 0
+            for b in batches:
+                mats = getattr(b, "instance_matrices", None)
+                total += len(mats) if mats is not None else fallback_single
+            return total
+
         native_batches = [
             b for b in renderer.batches if b.prim_path.startswith("/World/NativeInstances/")
         ]
-        self.assertEqual(len(native_batches), 18)
+        self.assertEqual(len(native_batches), 3)
+        self.assertEqual(_count_instances(native_batches, fallback_single=1), 18)
         # Identical prototypes across the 6 pillars should share geom_key (3 unique keys)
         native_geom_keys = {b.geom_key for b in native_batches}
         self.assertEqual(len(native_geom_keys), 3)
 
-        # PointInstancer: 4*5 = 20 positions minus 2 invisibleIds ([6, 13]) = 18 visible instances
+        # PointInstancer: 4*5 = 20 positions minus 2 invisibleIds ([6, 13]) = 18 visible instances across 3 prototype batches
         pi_batches = [
             b for b in renderer.batches if b.instancer_path == "/World/PointInstancer"
         ]
-        self.assertEqual(len(pi_batches), 18)
+        self.assertEqual(len(pi_batches), 3)
+        self.assertEqual(_count_instances(pi_batches), 18)
         # 3 prototypes -> 3 shared geom_keys
         pi_geom_keys = {b.geom_key for b in pi_batches}
         self.assertEqual(len(pi_geom_keys), 3)
@@ -57,6 +66,8 @@ class TestInstancing(unittest.TestCase):
         cube_muted = [b for b in pi_batches if b.prototype_path == "/World/PointInstancer/Prototypes/CubeProto"]
         other_unmuted = [b for b in pi_batches if b.prototype_path != "/World/PointInstancer/Prototypes/CubeProto"]
         self.assertGreater(len(cube_muted), 0)
+        cube_muted_instances = _count_instances(cube_muted)
+        self.assertEqual(cube_muted_instances, 6)
         self.assertTrue(all(renderer._is_batch_locally_muted(b) for b in cube_muted))
         self.assertTrue(all(not renderer._is_batch_locally_muted(b) for b in other_unmuted))
         renderer.set_locally_muted_prims(set())
@@ -66,7 +77,8 @@ class TestInstancing(unittest.TestCase):
         UsdGeom.Imageable(cube_prim).MakeInvisible()
         renderer.rebuild_from_stage(stage, time_code=1.0)
         pi_after_hide = [b for b in renderer.batches if b.instancer_path == "/World/PointInstancer"]
-        self.assertEqual(len(pi_after_hide), 18 - len(cube_muted))
+        self.assertEqual(len(pi_after_hide), 3 - len(cube_muted))
+        self.assertEqual(_count_instances(pi_after_hide), 18 - cube_muted_instances)
 
     def test_configure_primitive_set_instanceable(self):
         graph = NodeGraph()
@@ -123,7 +135,8 @@ class TestInstancing(unittest.TestCase):
         renderer = UsdStageGLRenderer()
         renderer.rebuild_from_stage(stage, time_code=1.0)
         pi_batches = [b for b in renderer.batches if b.instancer_path == "/World/instancer1"]
-        self.assertEqual(len(pi_batches), 12)
+        self.assertEqual(len(pi_batches), 1)
+        self.assertEqual(len(pi_batches[0].instance_matrices), 12)
 
         # Circle 7 instances
         inst.set_param_value("pattern", "Circle")
@@ -131,7 +144,8 @@ class TestInstancing(unittest.TestCase):
         stage = evaluator.evaluate_to_node(inst.id, time_code=1.0)
         renderer.rebuild_from_stage(stage, time_code=1.0)
         pi_batches = [b for b in renderer.batches if b.instancer_path == "/World/instancer1"]
-        self.assertEqual(len(pi_batches), 7)
+        self.assertEqual(len(pi_batches), 1)
+        self.assertEqual(len(pi_batches[0].instance_matrices), 7)
 
         # Random 9 instances
         inst.set_param_value("pattern", "Random")
@@ -139,7 +153,8 @@ class TestInstancing(unittest.TestCase):
         stage = evaluator.evaluate_to_node(inst.id, time_code=1.0)
         renderer.rebuild_from_stage(stage, time_code=1.0)
         pi_batches = [b for b in renderer.batches if b.instancer_path == "/World/instancer1"]
-        self.assertEqual(len(pi_batches), 9)
+        self.assertEqual(len(pi_batches), 1)
+        self.assertEqual(len(pi_batches[0].instance_matrices), 9)
 
 
 if __name__ == "__main__":

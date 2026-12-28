@@ -349,7 +349,10 @@ def _blackbody_rgb(temp_k: float) -> Tuple[float, float, float]:
 
 
 def _is_pure_image_swizzle_chain(shader_in: Optional[UsdShade.Input], visited: Optional[Set[str]] = None) -> bool:
-    """Returns True if `shader_in` is a pure Image -> Separate/Extract/Convert/Place2D chain with no math/noise ops."""
+    """
+    Returns True if `shader_in` is a pure Image -> Separate/Extract/Convert/Place2D/NormalMap/Remap/scalar-Power
+    (or Quixel `*Encoding*` `ifgreater`) chain that MaterialCompiler + GPU shaders evaluate natively at full res.
+    """
     if not shader_in or not shader_in.HasConnectedSource():
         return False
     if visited is None:
@@ -361,18 +364,74 @@ def _is_pure_image_swizzle_chain(shader_in: Optional[UsdShade.Input], visited: O
     pstr = src_prim.GetPath().pathString
     if pstr in visited:
         return False
-    visited.add(pstr)
+    branch_visited = visited | {pstr}
     if src_prim.IsA(UsdShade.NodeGraph):
         ng = UsdShade.NodeGraph(src_prim)
-        return any(_is_pure_image_swizzle_chain(o, visited) for o in ng.GetOutputs())
+        return any(_is_pure_image_swizzle_chain(o, branch_visited) for o in ng.GetOutputs())
     sh = UsdShade.Shader(src_prim)
     id_attr = sh.GetIdAttr()
     iid = str(id_attr.Get() or "").lower() if id_attr else ""
     if _matches_op(iid, "image") or "usduvtexture" in iid or "usd_uv_texture" in iid:
         return True
-    if any(_matches_op(iid, op) for op in ("separate", "extract", "convert", "place2d", "usdtransform2d")):
+    if any(_matches_op(iid, op) for op in ("separate", "extract", "convert", "place2d", "usdtransform2d", "normalmap")):
         in_p = sh.GetInput("in") or sh.GetInput("texcoord") or sh.GetInput("st")
-        return bool(in_p and _is_pure_image_swizzle_chain(in_p, visited))
+        if not in_p:
+            return False
+        in_name = in_p.GetFullName()
+        for extra in sh.GetInputs():
+            if extra.GetFullName() != in_name and extra.HasConnectedSource():
+                return False
+        return _is_pure_image_swizzle_chain(in_p, branch_visited)
+    if _matches_op(iid, "remap"):
+        in_p = sh.GetInput("in")
+        for pnm in ("inlow", "inhigh", "outlow", "outhigh"):
+            extra = sh.GetInput(pnm)
+            if extra and extra.HasConnectedSource():
+                return False
+        return bool(in_p and _is_pure_image_swizzle_chain(in_p, branch_visited))
+    if _matches_op(iid, "power"):
+        in_p = sh.GetInput("in1") or sh.GetInput("in")
+        in2_p = sh.GetInput("in2")
+        if in2_p and in2_p.HasConnectedSource():
+            return False
+        return bool(in_p and _is_pure_image_swizzle_chain(in_p, branch_visited))
+    if _matches_op(iid, "ifgreater") and "encoding" in src_prim.GetName().lower():
+        v1_p = sh.GetInput("value1")
+        v2_p = sh.GetInput("value2")
+        if v2_p and v2_p.HasConnectedSource():
+            return False
+        if not v1_p or not _is_pure_image_swizzle_chain(v1_p, branch_visited):
+            return False
+
+        def _is_scalar_encoding_branch(sub_in: Optional[UsdShade.Input], bvis: Set[str]) -> bool:
+            if not sub_in or not sub_in.HasConnectedSource():
+                return True
+            if _is_pure_image_swizzle_chain(sub_in, bvis):
+                return True
+            bconns = sub_in.GetConnectedSources()
+            if not bconns or not bconns[0]:
+                return False
+            bp = bconns[0][0].source.GetPrim()
+            bp_str = bp.GetPath().pathString
+            if bp_str in bvis:
+                return False
+            next_vis = bvis | {bp_str}
+            if bp.IsA(UsdShade.NodeGraph):
+                ng = UsdShade.NodeGraph(bp)
+                return any(_is_scalar_encoding_branch(o, next_vis) for o in ng.GetOutputs())
+            bsh = UsdShade.Shader(bp)
+            biid = str((bsh.GetIdAttr().Get() if bsh.GetIdAttr() else "") or "").lower()
+            if any(_matches_op(biid, op) for op in ("subtract", "multiply", "power")):
+                b_in1 = bsh.GetInput("in1") or bsh.GetInput("in")
+                b_in2 = bsh.GetInput("in2")
+                if b_in2 and b_in2.HasConnectedSource():
+                    return False
+                return bool(b_in1 and _is_scalar_encoding_branch(b_in1, next_vis))
+            return False
+
+        return _is_scalar_encoding_branch(sh.GetInput("in1"), branch_visited) and _is_scalar_encoding_branch(
+            sh.GetInput("in2"), branch_visited
+        )
     return False
 
 
