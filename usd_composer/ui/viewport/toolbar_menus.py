@@ -129,7 +129,7 @@ class ToolbarMenusMixin:
             "Points",
             "Bounding Box",
         ])
-        self.draw_mode_combo.currentTextChanged.connect(lambda _: self.update())
+        self.draw_mode_combo.currentTextChanged.connect(self._on_draw_mode_changed)
         self.draw_mode_combo.hide()
 
         self.btn_render = QPushButton("[R]", bar_container)
@@ -765,21 +765,31 @@ class ToolbarMenusMixin:
         self.view_mode_menu = menu
         self.btn_view_mode.setMenu(self.view_mode_menu)
 
-    def _select_draw_mode(self, mode: str):
-        self.draw_mode_combo.setCurrentText(mode)
-        if hasattr(self, "btn_view_mode"):
-            icon_rel = (
-                "viewport/shading_wire.svg"
-                if mode in ("Wireframe", "Wireframe On Surface", "Bounding Box")
-                else "viewport/shading_smooth.svg"
-            )
-            self.btn_view_mode.setIcon(IconManager.get_icon(icon_rel, 14))
-        if hasattr(self, "renderer"):
+    def _update_view_mode_icon(self, mode: str):
+        if not hasattr(self, "btn_view_mode"):
+            return
+        icon_rel = (
+            "viewport/shading_wire.svg"
+            if mode in ("Wireframe", "Wireframe On Surface", "Bounding Box")
+            else "viewport/shading_smooth.svg"
+        )
+        self.btn_view_mode.setIcon(IconManager.get_icon(icon_rel, 14))
+
+    def _on_draw_mode_changed(self, mode: str):
+        if hasattr(self, "renderer") and self.renderer is not None:
+            self.renderer.shading_mode = str(mode or "Smooth Shaded")
             if hasattr(self.renderer, "reset_temporal_history"):
                 self.renderer.reset_temporal_history()
             elif hasattr(self.renderer, "reset_taa_history"):
                 self.renderer.reset_taa_history()
+        self._update_view_mode_icon(str(mode or "Smooth Shaded"))
         self.update()
+
+    def _select_draw_mode(self, mode: str):
+        if self.draw_mode_combo.currentText() == mode:
+            self._on_draw_mode_changed(mode)
+        else:
+            self.draw_mode_combo.setCurrentText(mode)
 
     def _build_purpose_menu(self):
         menu = QMenu(self)
@@ -989,6 +999,18 @@ class ToolbarMenusMixin:
             "QMenu::item { padding: 4px 20px 4px 14px; min-width: 210px; } "
             "QMenu::item:selected { background: #e57e25; color: #fff; }"
         )
+        self._show_menu_checks = {}
+
+        def _toggle_dome_bg(v: bool):
+            self.renderer.show_dome_background = bool(v)
+            if hasattr(self, "btn_dome_bg"):
+                self.btn_dome_bg.blockSignals(True)
+                self.btn_dome_bg.setChecked(bool(v))
+                self.btn_dome_bg.blockSignals(False)
+            if hasattr(self.renderer, "reset_taa_history"):
+                self.renderer.reset_taa_history()
+            if hasattr(self, "pathtracer") and self.pathtracer is not None:
+                self.pathtracer.reset_accumulation()
 
         show_items = [
             ("Grid", lambda: getattr(self, "show_grid", True), lambda v: setattr(self, "show_grid", v)),
@@ -1000,7 +1022,7 @@ class ToolbarMenusMixin:
             ("Textures", lambda: self.renderer.show_textures, lambda v: setattr(self.renderer, "show_textures", v)),
             ("Bounding Boxes", lambda: self.renderer.show_bboxes, lambda v: setattr(self.renderer, "show_bboxes", v)),
             ("Selection Highlight", lambda: self.renderer.show_selection_highlight, lambda v: setattr(self.renderer, "show_selection_highlight", v)),
-            ("Dome Light As Background", lambda: self.renderer.show_dome_background, lambda v: (setattr(self.renderer, "show_dome_background", v), self.btn_dome_bg.setChecked(v), self.renderer.reset_taa_history() if hasattr(self.renderer, "reset_taa_history") else None)),
+            ("Dome Light As Background", lambda: self.renderer.show_dome_background, _toggle_dome_bg),
         ]
 
         for label_text, getter, setter in show_items:
@@ -1019,19 +1041,18 @@ class ToolbarMenusMixin:
             chk.setChecked(getter())
             chk.setStyleSheet("QCheckBox { background: transparent; }")
             layout.addWidget(chk)
+            self._show_menu_checks[label_text] = chk
 
             def make_toggled_handler(s=setter, lbl_name=label_text):
                 def on_toggled(checked):
                     s(checked)
-                    if (
-                        lbl_name == "Anti-Aliasing"
-                        and bool(getattr(self.renderer, "enable_aa", True))
-                        and str(getattr(self.renderer, "aa_mode", "Off")) == "TAA"
-                        and hasattr(self, "_start_gl_convergence_burst")
-                    ):
-                        self._start_gl_convergence_burst(7)
-                    else:
-                        self.update()
+                    if lbl_name == "Camera Mask":
+                        panel = getattr(self, "_display_settings_panel", None) or getattr(self, "display_panel", None)
+                        if panel is not None and hasattr(panel, "chk_filmgate"):
+                            panel.chk_filmgate.blockSignals(True)
+                            panel.chk_filmgate.setChecked(bool(checked))
+                            panel.chk_filmgate.blockSignals(False)
+                    self.update()
                 return on_toggled
 
             chk.toggled.connect(make_toggled_handler(setter, label_text))
@@ -1231,7 +1252,12 @@ class ToolbarMenusMixin:
         self.update()
 
     def _on_dome_bg_toggled(self, checked: bool):
-        self.renderer.show_dome_background = checked
+        self.renderer.show_dome_background = bool(checked)
+        chk = getattr(self, "_show_menu_checks", {}).get("Dome Light As Background")
+        if chk is not None:
+            chk.blockSignals(True)
+            chk.setChecked(bool(checked))
+            chk.blockSignals(False)
         if hasattr(self.renderer, "reset_taa_history"):
             self.renderer.reset_taa_history()
         if hasattr(self, "pathtracer"):
@@ -1375,8 +1401,114 @@ class ToolbarMenusMixin:
         chk = getattr(self, "_lighting_toggle_checks", {}).get(label_text)
         if chk is not None:
             chk.blockSignals(True)
-            chk.setChecked(checked)
+            chk.setChecked(bool(checked))
             chk.blockSignals(False)
+
+    def _sync_lighting_menu(self):
+        r = getattr(self, "renderer", None)
+        if r is None:
+            return
+        cur_lmode = str(getattr(r, "lighting_mode", "Scene Lights") or "Scene Lights")
+        if hasattr(self, "light_combo") and self.light_combo.findText(cur_lmode) >= 0:
+            self.light_combo.blockSignals(True)
+            self.light_combo.setCurrentText(cur_lmode)
+            self.light_combo.blockSignals(False)
+        for act in getattr(self, "_lighting_mode_actions", []):
+            act.blockSignals(True)
+            act.setChecked(act.text() == cur_lmode)
+            act.blockSignals(False)
+        toggle_map = {
+            "Shadows": bool(getattr(r, "enable_shadows", False)),
+            "Ambient Occlusion": bool(getattr(r, "enable_ao", False)),
+            "SSR Reflections": bool(getattr(r, "enable_ssr", True)),
+            "SSGI Indirect": bool(getattr(r, "enable_ssgi", True)),
+            "HDR Bloom": bool(getattr(r, "enable_bloom", False)),
+            "Diffuse": bool(getattr(r, "enable_diffuse", True)),
+            "Specular": bool(getattr(r, "enable_specular", True)),
+            "Anti-Aliasing": bool(getattr(r, "enable_aa", True)),
+        }
+        for label_text, val in toggle_map.items():
+            self._sync_lighting_toggle_check(label_text, val)
+        self._sync_lighting_menu_render_mode(getattr(self, "render_engine", "OpenGL") == "RTX")
+
+    def _sync_show_menu(self):
+        r = getattr(self, "renderer", None)
+        if r is None:
+            return
+        show_map = {
+            "Grid": bool(getattr(self, "show_grid", True)),
+            "Camera Mask": bool(getattr(self, "show_camera_mask", True)),
+            "Safe Frames": bool(getattr(self, "show_safe_frames", False)),
+            "Meshes": bool(getattr(r, "show_meshes", True)),
+            "Lights": bool(getattr(r, "show_lights", True)),
+            "Skeletons": bool(getattr(r, "show_skeletons", False)),
+            "Textures": bool(getattr(r, "show_textures", True)),
+            "Bounding Boxes": bool(getattr(r, "show_bboxes", False)),
+            "Selection Highlight": bool(getattr(r, "show_selection_highlight", True)),
+            "Dome Light As Background": bool(getattr(r, "show_dome_background", False)),
+        }
+        for label_text, val in show_map.items():
+            chk = getattr(self, "_show_menu_checks", {}).get(label_text)
+            if chk is not None:
+                chk.blockSignals(True)
+                chk.setChecked(bool(val))
+                chk.blockSignals(False)
+
+    def sync_ui_from_renderer(self):
+        """Bidirectionally synchronizes all viewport toolbars, menus, and Display Settings from renderer state."""
+        if getattr(self, "_gl_cleaned", False):
+            return
+        r = getattr(self, "renderer", None)
+        if r is None:
+            return
+
+        synced_panels = set()
+        for panel_attr in ("display_panel", "_display_settings_panel"):
+            panel = getattr(self, panel_attr, None)
+            if panel is not None and id(panel) not in synced_panels and hasattr(panel, "sync_from_renderer"):
+                synced_panels.add(id(panel))
+                panel.sync_from_renderer()
+
+        self._sync_lighting_menu()
+        self._sync_show_menu()
+
+        if hasattr(self, "btn_dome_bg"):
+            self.btn_dome_bg.blockSignals(True)
+            self.btn_dome_bg.setChecked(bool(getattr(r, "show_dome_background", False)))
+            self.btn_dome_bg.blockSignals(False)
+
+        shading_mode = str(getattr(r, "shading_mode", "") or "")
+        if not shading_mode and hasattr(self, "draw_mode_combo"):
+            shading_mode = self.draw_mode_combo.currentText()
+        if not shading_mode:
+            shading_mode = "Smooth Shaded"
+        r.shading_mode = shading_mode
+        if hasattr(self, "draw_mode_combo") and self.draw_mode_combo.findText(shading_mode) >= 0:
+            self.draw_mode_combo.blockSignals(True)
+            self.draw_mode_combo.setCurrentText(shading_mode)
+            self.draw_mode_combo.blockSignals(False)
+        self._update_view_mode_icon(shading_mode)
+
+        c_mode = str(getattr(r, "color_mode", "ACES") or "ACES")
+        if hasattr(self, "color_combo") and self.color_combo.findText(c_mode) >= 0:
+            self.color_combo.blockSignals(True)
+            self.color_combo.setCurrentText(c_mode)
+            self.color_combo.blockSignals(False)
+
+        k_mode = str(getattr(self, "selection_kind_mode", "Component") or "Component")
+        if hasattr(self, "kind_combo") and self.kind_combo.findText(k_mode) >= 0:
+            self.kind_combo.blockSignals(True)
+            self.kind_combo.setCurrentText(k_mode)
+            self.kind_combo.blockSignals(False)
+
+        eng = str(getattr(self, "render_engine", "OpenGL") or "OpenGL")
+        if hasattr(self, "render_engine_combo") and self.render_engine_combo.findText(eng) >= 0:
+            self.render_engine_combo.blockSignals(True)
+            self.render_engine_combo.setCurrentText(eng)
+            self.render_engine_combo.blockSignals(False)
+
+        if hasattr(self, "_sync_purpose_controls") and hasattr(r, "active_purposes"):
+            self._sync_purpose_controls(r.active_purposes)
 
     def _toggle_display_settings_panel(self):
         panel = getattr(self, "_display_settings_panel", None)

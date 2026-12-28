@@ -1316,11 +1316,14 @@ class GLViewportWidget(HudOverlayMixin, ToolbarMenusMixin, GizmoInteractionMixin
         self.pathtracer.mark_scene_dirty()
         if not new_auto and prev_engine != norm and hasattr(self.renderer, "reset_temporal_history"):
             self.renderer.reset_temporal_history(reset_hdr=True)
-        if hasattr(self, "_sync_lighting_menu_render_mode"):
-            self._sync_lighting_menu_render_mode(norm == "RTX")
-        panel = getattr(self, "_display_settings_panel", None)
-        if panel is not None:
-            panel.sync_from_renderer()
+        if hasattr(self, "sync_ui_from_renderer"):
+            self.sync_ui_from_renderer()
+        else:
+            if hasattr(self, "_sync_lighting_menu_render_mode"):
+                self._sync_lighting_menu_render_mode(norm == "RTX")
+            panel = getattr(self, "_display_settings_panel", None)
+            if panel is not None:
+                panel.sync_from_renderer()
         self._update_hud()
         self.update()
 

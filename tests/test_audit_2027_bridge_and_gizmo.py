@@ -7,15 +7,16 @@ Production code bugs (if triggered) are asserted strictly without workarounds.
 
 from __future__ import annotations
 
+import ast
 import os
 import sys
 import unittest
 from types import SimpleNamespace
 
-from PySide6.QtCore import QPoint, QRect
+from PySide6.QtCore import QPoint, QRect, QTimer
 from PySide6.QtGui import QUndoStack
 from PySide6.QtWidgets import QApplication
-from pxr import Gf, Sdf, Usd, UsdGeom
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
@@ -163,13 +164,22 @@ class TestGraphViewportBridge(unittest.TestCase):
         h._on_parameter_interactive_changed(surf.id, "specular_roughness", 0.35)
         self.assertEqual(h.fast_cook_calls, [(mlib.id, True)])
 
-        # 2. Displacement parameter scrub -> coalesced timer -> material_only=False
+        # 2. Displacement parameter scrub -> coalesced QTimer without TypeError -> material_only=False
         h.fast_cook_calls.clear()
-        h._on_parameter_interactive_changed(disp.id, "scale", 0.12)
-        self.assertEqual(h.fast_cook_calls, [], "Displacement scrub should coalesce on 16ms QTimer")
-        self.assertEqual(getattr(h, "_disp_scrub_pending_gid", None), mlib.id)
-        h._flush_displacement_interactive_cook()
-        self.assertEqual(h.fast_cook_calls, [(mlib.id, False)])
+        try:
+            with self.assertNoLogs("usd_composer.ui.graph_viewport_bridge", level="WARNING"):
+                h._on_parameter_interactive_changed(disp.id, "scale", 0.12)
+            self.assertEqual(h.fast_cook_calls, [], "Displacement scrub should coalesce on 16ms QTimer")
+            self.assertEqual(getattr(h, "_disp_scrub_pending_gid", None), mlib.id)
+            timer = getattr(h, "_disp_scrub_timer", None)
+            self.assertIsInstance(timer, QTimer)
+            self.assertTrue(timer.isActive())
+            h._flush_displacement_interactive_cook()
+            self.assertEqual(h.fast_cook_calls, [(mlib.id, False)])
+        finally:
+            timer = getattr(h, "_disp_scrub_timer", None)
+            if timer is not None:
+                timer.stop()
 
 
 class TestGizmoInteraction(unittest.TestCase):
@@ -223,6 +233,63 @@ class TestGizmoInteraction(unittest.TestCase):
         # Ray missing all axes returns None
         miss = gizmo.test_hit(Gf.Vec3d(50.0, 50.0, 5.0), Gf.Vec3d(0.0, 0.0, -1.0), eye)
         self.assertIsNone(miss)
+
+    def test_04_single_apply_interactive_matrix_and_preserves_upstream_trs(self):
+        """Regression test: _apply_interactive_matrix is defined once and preserves upstream TRS xformOps."""
+        gizmo_path = os.path.join(ROOT, "usd_composer", "ui", "viewport", "gizmo_interaction.py")
+        with open(gizmo_path, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=gizmo_path)
+
+        defs = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "GizmoInteractionMixin":
+                defs = [
+                    sub for sub in node.body
+                    if isinstance(sub, ast.FunctionDef) and sub.name == "_apply_interactive_matrix"
+                ]
+        self.assertEqual(len(defs), 1, f"Expected single _apply_interactive_matrix definition, found {len(defs)}")
+
+        stage = Usd.Stage.CreateInMemory()
+        cube = UsdGeom.Cube.Define(stage, "/World/Cube")
+        xf = UsdGeom.Xformable(cube.GetPrim())
+        xf.AddTranslateOp().Set(Gf.Vec3d(1.0, 2.0, 3.0))
+        xf.AddRotateXYZOp().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+        xf.AddScaleOp().Set(Gf.Vec3f(2.0, 2.0, 2.0))
+
+        dome = UsdLux.DomeLight.Define(stage, "/World/Dome")
+        dome.AddRotateXYZOp().Set(Gf.Vec3f(0.0, 15.0, 0.0))
+
+        host = _GizmoHost(stage)
+        host.renderer = SimpleNamespace(
+            batches=[],
+            light_batches=[],
+            scene_lights=[],
+            set_prim_transform_matrix_exact=lambda *_a, **_kw: None,
+            set_dome_rotation_matrix_from_world=lambda mat: setattr(host, "_dome_rot_mat", mat),
+        )
+        host.notify_pathtracer_interactive = lambda **kw: setattr(host, "_pt_notified", kw)
+
+        # Applying op_suffix="transform2" must preserve upstream Translate/RotateXYZ/Scale ops
+        delta_mat = Gf.Matrix4d().SetTranslate(Gf.Vec3d(5.0, 0.0, 0.0))
+        host._apply_interactive_matrix("/World/Cube", delta_mat, op_suffix="transform2")
+
+        op_names = [op.GetOpName() for op in xf.GetOrderedXformOps()]
+        self.assertEqual(op_names[0], "xformOp:transform:transform2")
+        self.assertIn("xformOp:translate", op_names)
+        self.assertIn("xformOp:rotateXYZ", op_names)
+        self.assertIn("xformOp:scale", op_names)
+        self.assertEqual(xf.GetOrderedXformOps()[1].Get(), Gf.Vec3d(1.0, 2.0, 3.0))
+
+        world_t = xf.ComputeLocalToWorldTransform(Usd.TimeCode(0.0)).ExtractTranslation()
+        self.assertAlmostEqual(float(world_t[0]), 6.0, places=4)
+        self.assertAlmostEqual(float(world_t[1]), 2.0, places=4)
+        self.assertAlmostEqual(float(world_t[2]), 3.0, places=4)
+
+        # DomeLight interactive matrix triggers _finalize_interactive_prim_xform dome sync & PT notice
+        dome_mat = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d.YAxis(), 45.0))
+        host._apply_interactive_matrix("/World/Dome", dome_mat, op_suffix="xform_dome")
+        self.assertTrue(hasattr(host, "_dome_rot_mat"))
+        self.assertFalse(host._pt_notified["geometry_changed"])
 
 
 if __name__ == "__main__":

@@ -763,13 +763,17 @@ class ViewportDisplayPanel(QWidget):
                 w.setVisible(is_taa)
 
     def _sync_lighting_menu(self):
-        if hasattr(self.vp, "_sync_lighting_toggle_check"):
+        if hasattr(self.vp, "_sync_lighting_menu"):
+            self.vp._sync_lighting_menu()
+        elif hasattr(self.vp, "_sync_lighting_toggle_check"):
             r = self.vp.renderer
             self.vp._sync_lighting_toggle_check("Shadows", bool(r.enable_shadows))
             self.vp._sync_lighting_toggle_check("Ambient Occlusion", bool(r.enable_ao))
             self.vp._sync_lighting_toggle_check("SSR Reflections", bool(getattr(r, "enable_ssr", True)))
             self.vp._sync_lighting_toggle_check("SSGI Indirect", bool(getattr(r, "enable_ssgi", True)))
-            self.vp._sync_lighting_toggle_check("HDR Bloom", bool(getattr(r, "enable_bloom", True)))
+            self.vp._sync_lighting_toggle_check("HDR Bloom", bool(getattr(r, "enable_bloom", False)))
+            self.vp._sync_lighting_toggle_check("Diffuse", bool(getattr(r, "enable_diffuse", True)))
+            self.vp._sync_lighting_toggle_check("Specular", bool(getattr(r, "enable_specular", True)))
             self.vp._sync_lighting_toggle_check("Anti-Aliasing", bool(r.enable_aa))
 
     def _mark_custom_preset(self):
@@ -1220,6 +1224,13 @@ class ViewportDisplayPanel(QWidget):
         pt = getattr(self.vp, "pathtracer", None)
         if pt is not None:
             pt.rtx_enable_denoiser = bool(checked)
+            if checked and str(getattr(pt, "rtx_denoiser_mode", "auto") or "auto").lower() == "off":
+                pt.rtx_denoiser_mode = "auto"
+                self.cmb_rtx_denoise_mode.blockSignals(True)
+                idx = self.cmb_rtx_denoise_mode.findData("auto")
+                if idx >= 0:
+                    self.cmb_rtx_denoise_mode.setCurrentIndex(idx)
+                self.cmb_rtx_denoise_mode.blockSignals(False)
             if hasattr(self.vp, "_update_hud"):
                 self.vp._update_hud()
             self.vp.update()
@@ -1231,7 +1242,12 @@ class ViewportDisplayPanel(QWidget):
         if pt is not None:
             mode = self.cmb_rtx_denoise_mode.currentData()
             if mode:
-                pt.rtx_denoiser_mode = str(mode)
+                mode_str = str(mode).lower()
+                pt.rtx_denoiser_mode = mode_str
+                pt.rtx_enable_denoiser = (mode_str != "off")
+                self.chk_rtx_denoise.blockSignals(True)
+                self.chk_rtx_denoise.setChecked(pt.rtx_enable_denoiser)
+                self.chk_rtx_denoise.blockSignals(False)
                 if hasattr(self.vp, "_update_hud"):
                     self.vp._update_hud()
                 self.vp.update()
@@ -1368,6 +1384,8 @@ class ViewportDisplayPanel(QWidget):
         if self._syncing:
             return
         self.vp.show_camera_mask = bool(checked)
+        if hasattr(self.vp, "_sync_show_menu"):
+            self.vp._sync_show_menu()
         self.vp.update()
 
     def _rebuild_geometry(self):
@@ -1402,9 +1420,9 @@ class ViewportDisplayPanel(QWidget):
         r.apply_quality_preset("High")
         r.shadow_pcf_radius = 8.0
         r.shadow_normal_bias = 3.0
-        r.ao_radius = 0.45
-        r.ao_intensity = 1.15
-        r.ao_bias = 0.025
+        r.ao_radius = float(getattr(type(r), "DEFAULT_AO_RADIUS", 0.35))
+        r.ao_intensity = float(getattr(type(r), "DEFAULT_AO_INTENSITY", 1.0))
+        r.ao_bias = float(getattr(type(r), "DEFAULT_AO_BIAS", 0.03))
         r.ssr_roughness_cutoff = 0.65
         r.ssgi_intensity = 1.0
         r.bloom_intensity = 0.12
@@ -1461,8 +1479,11 @@ class ViewportDisplayPanel(QWidget):
 
         self.vp.camera.gate_fit = "best"
         self.vp.show_camera_filmgate = True
-        self.sync_from_renderer()
-        self._sync_lighting_menu()
+        if hasattr(self.vp, "sync_ui_from_renderer"):
+            self.vp.sync_ui_from_renderer()
+        else:
+            self.sync_from_renderer()
+            self._sync_lighting_menu()
         if geom_dirty:
             self._rebuild_geometry()
         else:

@@ -312,54 +312,6 @@ class GizmoInteractionMixin:
                         sl_mat = np.array(sl_xf.ComputeLocalToWorldTransform(tc), dtype=np.float32)
                         sl.position = (float(sl_mat[3, 0]), float(sl_mat[3, 1]), float(sl_mat[3, 2]))
 
-    def _apply_interactive_matrix(self, target_prim_path: str, mat: Gf.Matrix4d, op_suffix: Optional[str] = None):
-        target = target_prim_path or self.selected_prim_path
-        if not self.stage or not target:
-            return
-        prim = self.stage.GetPrimAtPath(Sdf.Path(target))
-        if not prim.IsValid():
-            return
-        xformable = UsdGeom.Xformable(prim)
-        if not xformable:
-            return
-
-        chosen_op = None
-        if op_suffix:
-            target_op_name = f"xformOp:transform:{op_suffix}"
-            for op in xformable.GetOrderedXformOps():
-                if op.GetOpName() == target_op_name:
-                    chosen_op = op
-                    break
-            if not chosen_op:
-                existing_ops = list(xformable.GetOrderedXformOps())
-                chosen_op = xformable.AddTransformOp(opSuffix=op_suffix)
-                if existing_ops:
-                    xformable.SetXformOpOrder([chosen_op] + existing_ops)
-        else:
-            ordered_ops = xformable.GetOrderedXformOps()
-            transform_ops = [op for op in ordered_ops if op.GetOpType() == UsdGeom.XformOp.TypeTransform]
-            if transform_ops:
-                chosen_op = transform_ops[-1]
-            else:
-                chosen_op = xformable.AddTransformOp()
-
-        if chosen_op:
-            tc = Usd.TimeCode(self.current_time)
-            chosen_op.Set(mat, tc)
-            chosen_op.Set(mat, Usd.TimeCode.Default())
-
-        self._propagate_world_transforms_to_renderer(target)
-        if len(getattr(self.renderer, "_mega_excluded", ())) > 16:
-            self._mega_rebake_timer.start(250)
-        world_mat = xformable.ComputeLocalToWorldTransform(tc)
-        if self.camera.active_camera_path and self.camera.active_camera_path == target:
-            self.camera.sync_from_usd_camera(prim, self.current_time)
-        if prim.IsA(UsdGeom.Camera) and hasattr(self.renderer, "update_camera_batch"):
-            self.renderer.update_camera_batch(target, mat=np.array(world_mat, dtype=np.float32))
-        pivot_world = self._compute_prim_pivot_world_position(prim, world_mat)
-        self.gizmo.world_position = pivot_world if pivot_world is not None else world_mat.ExtractTranslation()
-        self.gizmo.set_transform(np.array(world_mat, dtype=np.float32), pivot_world_pos=pivot_world)
-
     def _apply_interactive_transform(self, pos: Gf.Vec3d, rot: Gf.Vec3d, scale: Gf.Vec3d, target_prim_path: Optional[str] = None):
         target = target_prim_path or self.selected_prim_path
         if not self.stage or not target:
@@ -465,16 +417,17 @@ class GizmoInteractionMixin:
 
     def _apply_interactive_matrix(self, prim_path: str, mat: Gf.Matrix4d, op_suffix: Optional[str] = None):
         """Interactive 60 FPS fallback for nodes driving a full matrix op (Transform, Camera)."""
-        if not self.stage or not prim_path or mat is None:
+        target = prim_path or self.selected_prim_path
+        if not self.stage or not target or mat is None:
             return
-        prim = self.stage.GetPrimAtPath(Sdf.Path(prim_path))
-        if not prim.IsValid():
+        prim = self.stage.GetPrimAtPath(Sdf.Path(target))
+        if not prim.IsValid() or prim.IsInstanceProxy():
             return
         xformable = UsdGeom.Xformable(prim)
         if not xformable:
             return
 
-        ordered_ops = xformable.GetOrderedXformOps()
+        ordered_ops = list(xformable.GetOrderedXformOps())
         chosen_transform_op = None
         if op_suffix:
             candidate_names = {f"xformOp:{op_suffix}", f"xformOp:transform:{op_suffix}"}
@@ -482,22 +435,26 @@ class GizmoInteractionMixin:
                 if op.GetOpName() in candidate_names:
                     chosen_transform_op = op
                     break
-        if not chosen_transform_op:
+            if not chosen_transform_op:
+                clean_suffix = op_suffix[len("transform:"):] if op_suffix.startswith("transform:") else op_suffix
+                chosen_transform_op = xformable.AddTransformOp(opSuffix=clean_suffix)
+                if ordered_ops:
+                    xformable.SetXformOpOrder([chosen_transform_op] + ordered_ops)
+        else:
             transform_ops = [op for op in ordered_ops if op.GetOpType() == UsdGeom.XformOp.TypeTransform]
             if transform_ops:
                 chosen_transform_op = transform_ops[-1]
+            else:
+                chosen_transform_op = xformable.AddTransformOp()
+                if ordered_ops:
+                    xformable.SetXformOpOrder([chosen_transform_op] + ordered_ops)
 
         tc = Usd.TimeCode(self.current_time)
         if chosen_transform_op:
             chosen_transform_op.Set(mat, tc)
             chosen_transform_op.Set(mat, Usd.TimeCode.Default())
-        else:
-            xformable.ClearXformOpOrder()
-            op = xformable.AddTransformOp()
-            op.Set(mat, tc)
-            op.Set(mat, Usd.TimeCode.Default())
 
-        self._finalize_interactive_prim_xform(prim_path, prim, tc)
+        self._finalize_interactive_prim_xform(target, prim, tc)
 
     def _finalize_interactive_prim_xform(
         self,

@@ -124,6 +124,10 @@ _EMPTY_DIR_MATS_F32 = np.empty((0, 41), dtype=np.float32)
 class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
     """Extracts, caches, and renders a Usd.Stage using pure standalone OpenGL with GLSL PBR."""
 
+    DEFAULT_AO_RADIUS: float = 0.35
+    DEFAULT_AO_INTENSITY: float = 1.0
+    DEFAULT_AO_BIAS: float = 0.03
+
     def __init__(self):
         self.batches: List[RenderPrimBatch] = []
         self.scene_lights: List[RenderLightInfo] = []
@@ -142,7 +146,9 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         self._lookdev_vram_epoch: int = 0
         self._defer_uncached_dome_ibl: bool = False
         self.lighting_mode: str = "Scene Lights"  # "Scene Lights", "Headlight", "Unlit"
+        self.shading_mode: str = "Smooth Shaded"
         self.color_mode: str = "ACES"            # "ACES", "sRGB", "Raw"
+        self.vram_residency_mode: str = "exclusive"
         self.show_dome_background: bool = False
         self.show_meshes: bool = True
         self.show_lights: bool = True
@@ -158,9 +164,9 @@ class UsdStageGLRenderer(GLShadowMixin, GLPostFXMixin, GLPickingMixin):
         self.shadow_map_size: int = 2048
         self.shadow_pcf_radius: float = 8.0
         self.shadow_normal_bias: float = 3.0
-        self.ao_radius: float = 0.35
-        self.ao_intensity: float = 1.0
-        self.ao_bias: float = 0.03
+        self.ao_radius: float = self.DEFAULT_AO_RADIUS
+        self.ao_intensity: float = self.DEFAULT_AO_INTENSITY
+        self.ao_bias: float = self.DEFAULT_AO_BIAS
         self.ao_mode: str = "XeGTAO"  # "Off" | "SSAO" | "XeGTAO"
         self.ao_half_res: bool = False
         self.enable_specular_occlusion: bool = True

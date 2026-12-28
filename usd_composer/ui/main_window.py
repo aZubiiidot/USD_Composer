@@ -809,20 +809,29 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
         self.shared_node_scene.snap_to_grid = snap
 
         low_spec = bool(prefs.get("viewport.low_spec_mode", False))
-        msaa = 0 if low_spec else int(prefs.get("viewport.msaa_samples", 4) or 0)
+        raw_msaa = prefs.get("viewport.msaa_samples", 4)
+        msaa = 0 if low_spec else int(4 if raw_msaa is None else raw_msaa)
         fxaa = False if low_spec else bool(prefs.get("viewport.enable_fxaa", True))
         def_eng = str(prefs.get("viewport.default_renderer", "OpenGL") or "OpenGL")
+        res_mode = str(prefs.get("viewport.vram_residency_mode", "exclusive") or "exclusive").strip().lower()
+        if res_mode not in ("exclusive", "keep_both"):
+            res_mode = "exclusive"
 
         for inst in self.workspace.get_instances_by_type("viewport"):
             vp = inst.widget
             if not vp:
                 continue
-            vp.renderer.aa_msaa_samples = msaa
-            vp.renderer.enable_aa = fxaa or (msaa > 0) or (str(prefs.get("viewport.aa_mode", "TAA")) != "Off")
+            vp.vram_residency_mode = res_mode
+            vp.renderer.vram_residency_mode = res_mode
             if low_spec:
                 vp.renderer.apply_quality_preset("Draft")
+                vp.renderer.aa_msaa_samples = 0
                 vp.renderer.enable_ao = False
+                vp.renderer.ao_mode = "Off"
                 vp.renderer.enable_shadows = False
+                vp.renderer.shadow_mode = "Off"
+                vp.renderer.enable_aa = False
+                vp.renderer.aa_mode = "Off"
             else:
                 if initial_startup:
                     preset_pref = str(prefs.get("viewport.opengl_quality_preset", "High") or "High")
@@ -853,21 +862,28 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
                 vp.renderer.aa_mode = aa_mode
                 if aa_mode != "Off":
                     vp.renderer._last_aa_mode = aa_mode
-                vp.renderer.enable_aa = (aa_mode != "Off")
-                vp.renderer.taa_sharpness = float(prefs.get("viewport.taa_sharpness", 0.25) or 0.25)
-                vp.renderer.exposure = float(prefs.get("viewport.exposure", 0.0) or 0.0)
-                if initial_startup:
-                    def_shading = str(prefs.get("viewport.default_shading_mode", "Smooth Shaded"))
-                    if hasattr(vp, "draw_mode_combo") and vp.draw_mode_combo.findText(def_shading) >= 0:
-                        vp.draw_mode_combo.setCurrentText(def_shading)
+                vp.renderer.aa_msaa_samples = msaa
+                vp.renderer.enable_aa = (aa_mode != "Off") and (fxaa or (msaa > 0) or (aa_mode == "TAA"))
+                raw_taa_sharp = prefs.get("viewport.taa_sharpness", 0.25)
+                vp.renderer.taa_sharpness = float(0.25 if raw_taa_sharp is None else raw_taa_sharp)
+                raw_exposure = prefs.get("viewport.exposure", 0.0)
+                vp.renderer.exposure = float(0.0 if raw_exposure is None else raw_exposure)
+            if initial_startup:
+                def_shading = str(prefs.get("viewport.default_shading_mode", "Smooth Shaded"))
+                if hasattr(vp, "draw_mode_combo") and vp.draw_mode_combo.findText(def_shading) >= 0:
+                    vp.renderer.shading_mode = def_shading
             if hasattr(vp, "pathtracer") and vp.pathtracer is not None:
                 vp.pathtracer.max_samples = int(prefs.get("viewport.pathtracer_max_samples", 128) or 128)
                 vp.pathtracer.max_bounces = int(prefs.get("viewport.pathtracer_bounces", 3) or 3)
                 vp.pathtracer.interactive_scale = 0.35 if low_spec else float(prefs.get("viewport.pathtracer_interactive_scale", 0.5) or 0.5)
                 vp.pathtracer.rtx_enable_restir = bool(prefs.get("viewport.rtx_enable_restir", True))
-                vp.pathtracer.rtx_denoiser_mode = str(prefs.get("viewport.rtx_denoiser_mode", "auto"))
+                d_mode = str(prefs.get("viewport.rtx_denoiser_mode", "auto") or "auto").strip().lower()
+                vp.pathtracer.rtx_denoiser_mode = d_mode
+                vp.pathtracer.rtx_enable_denoiser = (d_mode != "off")
                 vp.pathtracer.reset_accumulation()
-            if getattr(vp, "display_panel", None) is not None:
+            if hasattr(vp, "sync_ui_from_renderer"):
+                vp.sync_ui_from_renderer()
+            elif getattr(vp, "display_panel", None) is not None:
                 vp.display_panel.sync_from_renderer()
             if initial_startup and hasattr(vp, "set_render_engine"):
                 vp.set_render_engine(def_eng)
@@ -1169,13 +1185,30 @@ class ComposerMainWindow(MenuBuilderMixin, GraphViewportBridgeMixin, QMainWindow
                     ):
                         if attr in vp_st:
                             setattr(ren, attr, bool(vp_st[attr]))
+                    if "enable_shadows" in vp_st:
+                        if ren.enable_shadows and getattr(ren, "shadow_mode", "Off") == "Off":
+                            ren.shadow_mode = str(getattr(ren, "_last_shadow_mode", "PCSS") or "PCSS")
+                        elif not ren.enable_shadows:
+                            ren.shadow_mode = "Off"
+                    if "enable_ao" in vp_st:
+                        if ren.enable_ao and getattr(ren, "ao_mode", "Off") == "Off":
+                            ren.ao_mode = str(getattr(ren, "_last_ao_mode", "XeGTAO") or "XeGTAO")
+                        elif not ren.enable_ao:
+                            ren.ao_mode = "Off"
+                    if "enable_aa" in vp_st:
+                        if ren.enable_aa and getattr(ren, "aa_mode", "Off") == "Off":
+                            ren.aa_mode = str(getattr(ren, "_last_aa_mode", "TAA") or "TAA")
+                        elif not ren.enable_aa:
+                            ren.aa_mode = "Off"
                 if hasattr(vp, "btn_render") and "purpose_render" in vp_st:
                     vp.btn_render.setChecked(bool(vp_st["purpose_render"]))
                 if hasattr(vp, "btn_proxy") and "purpose_proxy" in vp_st:
                     vp.btn_proxy.setChecked(bool(vp_st["purpose_proxy"]))
                 if hasattr(vp, "btn_guide") and "purpose_guide" in vp_st:
                     vp.btn_guide.setChecked(bool(vp_st["purpose_guide"]))
-                if hasattr(vp, "light_combo") and "lighting_mode" in vp_st:
+                if hasattr(vp, "sync_ui_from_renderer"):
+                    vp.sync_ui_from_renderer()
+                elif hasattr(vp, "light_combo") and "lighting_mode" in vp_st:
                     vp.light_combo.setCurrentText(str(vp_st["lighting_mode"]))
             vp.update()
 

@@ -602,8 +602,9 @@ class GraphViewportBridgeMixin:
         self._disp_scrub_pending_gid = gnode_id
         timer = getattr(self, "_disp_scrub_timer", None)
         if timer is None:
-            from PySide6.QtCore import QTimer
-            timer = QTimer(self)
+            from PySide6.QtCore import QObject, QTimer
+            parent = self if isinstance(self, QObject) else None
+            timer = QTimer(parent)
             timer.setSingleShot(True)
             timer.setInterval(16)
             timer.timeout.connect(self._flush_displacement_interactive_cook)
